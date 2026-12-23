@@ -23,7 +23,7 @@ var _ ports.EpochStore = (*EpochStore)(nil)
 // NewEpochStore returns a store using pool. Run Migrate first.
 func NewEpochStore(pool *pgxpool.Pool) *EpochStore { return &EpochStore{pool: pool} }
 
-const portLockKey = `hashtext('monsoon-exchange:' || current_schema() || ':' || $1)`
+const portLockKey = `hashtextextended('monsoon-exchange:' || current_schema() || ':' || $1, 0)`
 
 // Acquire implements ports.EpochStore.
 func (s *EpochStore) Acquire(ctx context.Context, port string) (ports.EpochLease, error) {
