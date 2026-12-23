@@ -99,6 +99,12 @@ function tape(text: string): void {
 function onMessage(m: Outbound): void {
   switch (m.type) {
     case "welcome":
+      if (m.secret) {
+        // Shown once by the server: keep it so this browser can log back in.
+        localStorage.setItem(secretKey(m.player), m.secret);
+        $("secret-value").textContent = m.secret;
+        $("secret-note").hidden = false;
+      }
       state.player = m.player;
       state.goods = m.goods;
       $("who").textContent = `${m.player} @ ${m.port}`;
@@ -116,6 +122,14 @@ function onMessage(m: Outbound): void {
     case "trade":
       tape(`${m.good} ${m.side === "buy" ? "▲" : "▼"} ${m.qty} @ ${formatCoins(m.price)}`);
       break;
+    case "fill": {
+      tape(`you ${m.side} ${m.qty} ${m.good} @ ${formatCoins(m.price)}`);
+      const o = state.orders.get(m.orderId);
+      if (o && m.remaining === 0) state.orders.delete(m.orderId);
+      else if (o) o.qty = m.remaining;
+      renderOrders();
+      break;
+    }
     case "ack": {
       const good = state.pending.get(m.reqId) ?? state.selected;
       state.pending.delete(m.reqId);
@@ -130,17 +144,34 @@ function onMessage(m: Outbound): void {
       break;
     }
     case "error":
-      if (!state.player) $("login-error").textContent = m.message;
+      if (!state.player) {
+        $("login-error").textContent = m.message;
+        if (m.code === "bad-credentials" && usedSavedSecret) {
+          // The server does not know this browser's saved secret (e.g. a
+          // fresh local server): forget it so the next try registers anew.
+          localStorage.removeItem(secretKey(lastName));
+          $("login-error").textContent = "saved secret rejected and forgotten; enter your secret or try again";
+        }
+        if (m.code === "name-taken" || m.code === "bad-credentials") $("secret").focus();
+      }
       else $("order-msg").textContent = `${m.code}: ${m.message}`;
       break;
   }
 }
 
-async function login(name: string): Promise<void> {
+let lastName = "";
+let usedSavedSecret = false;
+
+function secretKey(name: string): string {
+  return `monsoon.secret.${name}`;
+}
+
+async function login(name: string, typedSecret: string): Promise<void> {
   if (!/^[a-z0-9_-]{1,64}$/.test(name)) {
     $("login-error").textContent = "use a-z, 0-9, - or _";
     return;
   }
+  conn?.close(); // a failed earlier attempt
   conn = new Connection(wsURL(), onMessage, () => ($("order-msg").textContent = "disconnected; reload to rejoin"));
   try {
     await conn.opened();
@@ -149,17 +180,22 @@ async function login(name: string): Promise<void> {
     return;
   }
   view ??= new BookView($("stage"));
-  conn.send({ type: "hello", player: name });
+  const saved = localStorage.getItem(secretKey(name));
+  const secret = typedSecret || saved || undefined;
+  lastName = name;
+  usedSavedSecret = !typedSecret && saved !== null;
+  conn.send(secret ? { type: "hello", player: name, secret } : { type: "hello", player: name });
 }
 
 $("login-form").addEventListener("submit", (ev) => {
   ev.preventDefault();
-  void login($<HTMLInputElement>("name").value.trim());
+  void login($<HTMLInputElement>("name").value.trim(), $<HTMLInputElement>("secret").value.trim());
 });
 
-// ?player=name logs in directly, for quick local testing.
+// ?player=name logs in directly (with this browser's saved secret, if any),
+// for quick local testing.
 const preset = new URLSearchParams(location.search).get("player");
-if (preset) void login(preset);
+if (preset) void login(preset, "");
 
 $("order-form").addEventListener("submit", (ev) => {
   ev.preventDefault();
