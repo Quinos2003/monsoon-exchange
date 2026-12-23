@@ -344,6 +344,27 @@ func (e JournalEntry) Apply(current map[BalanceKey]int64) (map[BalanceKey]int64,
 	return next, nil
 }
 
+// Delta is one balance change of a validated entry. MayGoNegative says
+// whether the balance's account may end below zero.
+type Delta struct {
+	Key           BalanceKey
+	Amount        int64
+	MayGoNegative bool
+}
+
+// Deltas validates e and returns its balance changes sorted by key.
+func (e JournalEntry) Deltas() ([]Delta, error) {
+	ps, err := e.validate()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Delta, len(ps))
+	for i, p := range ps {
+		out[i] = Delta{Key: BalanceKey{p.Account, p.Asset}, Amount: p.Amount, MayGoNegative: p.acct.MayGoNegative()}
+	}
+	return out, nil
+}
+
 func addChecked(a, b int64) (int64, bool) {
 	s := a + b
 	if (b > 0 && s < a) || (b < 0 && s > a) {
