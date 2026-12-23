@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Monsoon Exchange</title>
+  </head>
+  <body>
+    <div id="login" class="panel">
+      <h1>Monsoon Exchange</h1>
+      <p>Kaveri Reach market. Pick a trader name (a-z, 0-9, - or _).</p>
+      <form id="login-form">
+        <input id="name" autocomplete="off" maxlength="64" placeholder="your name" required />
+        <button>Enter port</button>
+      </form>
+      <p id="login-error" class="error"></p>
+    </div>
+    <div id="app" hidden>
+      <aside class="panel">
+        <h2 id="who"></h2>
+        <ul id="goods"></ul>
+        <h3>Purse</h3>
+        <table id="balances"></table>
+      </aside>
+      <main>
+        <div id="stage"></div>
+        <div id="tape" class="panel"></div>
+      </main>
+      <aside class="panel">
+        <h3 id="ticket-title">Order</h3>
+        <form id="order-form">
+          <div class="row">
+            <label><input type="radio" name="side" value="buy" checked /> Buy</label>
+            <label><input type="radio" name="side" value="sell" /> Sell</label>
+          </div>
+          <div class="row">
+            <label><input type="radio" name="otype" value="limit" checked /> Limit</label>
+            <label><input type="radio" name="otype" value="market" /> Market</label>
+          </div>
+          <label>Price (coins) <input id="price" inputmode="decimal" placeholder="12.00" /></label>
+          <label>Quantity <input id="qty" inputmode="numeric" value="1" /></label>
+          <label>Budget (coins, market buy) <input id="budget" inputmode="decimal" placeholder="50.00" /></label>
+          <button>Place</button>
+        </form>
+        <p id="order-msg"></p>
+        <h3>Open orders</h3>
+        <ul id="orders"></ul>
+      </aside>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
