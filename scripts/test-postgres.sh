@@ -2,6 +2,8 @@
 # Starts a throwaway Postgres for integration tests on 127.0.0.1 and prints
 # the env var to export. Local test database only; credentials are not
 # secret. Stop it with: docker rm -f monsoon-pg-test
+# Set MONSOON_REQUIRE_POSTGRES=1 to make the Postgres tests fail instead of
+# skip when the database URL is missing.
 set -eu
 PORT="${MONSOON_TEST_PG_PORT:-55432}"
 PGUSER=monsoon
