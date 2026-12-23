@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
 	"github.com/Quinos2003/monsoon-exchange/internal/core/ports"
+	"github.com/Quinos2003/monsoon-exchange/internal/testkit/exchangecontract"
 	"github.com/Quinos2003/monsoon-exchange/internal/testkit/ledgercontract"
 )
 
@@ -195,9 +197,10 @@ func TestConcurrentMigrate(t *testing.T) {
 			})
 		}
 		wg.Wait()
+		files, _ := fs.Glob(migrations, "migrations/*.sql")
 		var n int
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil || n != 1 {
-			t.Fatalf("round %d: %d migrations recorded, %v", round, n, err)
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil || n != len(files) {
+			t.Fatalf("round %d: %d migrations recorded, want %d, %v", round, n, len(files), err)
 		}
 	}
 }
@@ -243,5 +246,41 @@ func TestLockTimeoutIsRetryable(t *testing.T) {
 	})
 	if !errors.Is(err, ports.ErrRetryable) {
 		t.Fatalf("want ErrRetryable, got %v", err)
+	}
+}
+
+func TestExchangeContract(t *testing.T) {
+	exchangecontract.Run(t, func(t *testing.T) exchangecontract.Harness {
+		pool := testPool(t)
+		return exchangecontract.Harness{Store: NewLedgerStore(pool), Epochs: NewEpochStore(pool)}
+	})
+}
+
+// TestEpochLeaseSurvivesOnlyItsSession checks a second store on another
+// pool sees the port busy, and a released lease frees it.
+func TestEpochLeaseSurvivesOnlyItsSession(t *testing.T) {
+	pool := testPool(t)
+	a, b := NewEpochStore(pool), NewEpochStore(pool)
+	la, err := a.Acquire(ctx, "kaveri")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Acquire(ctx, "kaveri"); !errors.Is(err, ports.ErrPortBusy) {
+		t.Fatalf("want ErrPortBusy, got %v", err)
+	}
+	other, err := b.Acquire(ctx, "saltmere")
+	if err != nil {
+		t.Fatalf("other port: %v", err)
+	}
+	other.Release()
+	la.Release()
+	la.Release() // idempotent
+	lb, err := b.Acquire(ctx, "kaveri")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lb.Release()
+	if lb.Epoch != la.Epoch+1 {
+		t.Fatalf("epoch %d after %d", lb.Epoch, la.Epoch)
 	}
 }

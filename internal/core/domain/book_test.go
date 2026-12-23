@@ -227,3 +227,18 @@ func TestRejectionsDoNotConsumeClientOrderID(t *testing.T) {
 	}
 	wantKinds(t, b.Place(lim("a", "x", Buy, 1, 1)), EvAccepted, EvRested)
 }
+
+func TestAcceptedLookup(t *testing.T) {
+	b := mustBook()
+	if b.Accepted("a", "x") {
+		t.Fatal("unknown order reported accepted")
+	}
+	b.Place(lim("a", "x", Buy, 10, 1))
+	b.Place(lim("a", "bad", Buy, 0, 1))
+	if !b.Accepted("a", "x") || b.Accepted("a", "bad") || b.Accepted("b", "x") {
+		t.Fatal("wrong accepted state")
+	}
+	if e := lim("a", "y", Buy, 10, 1).Rejection(RejectFunds); e.Kind != EvRejected || e.Seq != 0 || e.Reason != RejectFunds {
+		t.Fatalf("got %+v", e)
+	}
+}

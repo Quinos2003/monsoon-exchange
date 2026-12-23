@@ -139,3 +139,18 @@ func (l *Ledger) Reconcile(ctx context.Context) error {
 	}
 	return nil
 }
+
+// Holds lists every non-zero balance on a hold account at port.
+func (l *Ledger) Holds(ctx context.Context, port string) (map[domain.BalanceKey]int64, error) {
+	snap, err := l.store.Snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := map[domain.BalanceKey]int64{}
+	for k, v := range snap.Balances {
+		if v != 0 && k.Account.Kind() == domain.KindHold && k.Account.Port() == port {
+			out[k] = v
+		}
+	}
+	return out, nil
+}

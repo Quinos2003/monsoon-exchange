@@ -46,7 +46,7 @@ Go services in a hexagonal layout, a TypeScript + PixiJS browser client, Postgre
 | Component | Role |
 |---|---|
 | gateway | WebSocket endpoint for the client. Authenticates the session, routes commands to exchange/ledger/world, fans out market data and world updates. |
-| exchange | One matching engine per port. Single-threaded, deterministic, price-time priority. Every accepted command and every resulting event goes to an append-only event log; replaying the log rebuilds the book exactly. |
+| exchange | One matching engine per port. Single-threaded, deterministic, price-time priority. One process serves a port at a time: opening it takes a new epoch and an exclusive lease, and every ledger key the exchange writes is scoped by that epoch. Orders are round-scoped: they do not survive a restart, and opening a port first returns every hold there to its owner. |
 | ledger | Double-entry accounts for coins and every good, per player per port. Every trade, haul, raid and tax is one balanced journal entry. Every transfer carries an idempotency key. A reconciliation check proves the books balance. |
 | world | Zone servers running a 20 Hz authoritative tick. Interest management (players only receive entities near them). Caravans hand off between zones as they cross boundaries. |
 | orchestration | Long-running flows: voyages, guild wars, season changes. Temporal, added in a later phase. |
