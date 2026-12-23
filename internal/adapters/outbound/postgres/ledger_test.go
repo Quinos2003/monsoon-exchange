@@ -16,6 +16,7 @@ import (
 	"github.com/Quinos2003/monsoon-exchange/internal/core/ports"
 	"github.com/Quinos2003/monsoon-exchange/internal/testkit/exchangecontract"
 	"github.com/Quinos2003/monsoon-exchange/internal/testkit/ledgercontract"
+	"github.com/Quinos2003/monsoon-exchange/internal/testkit/playercontract"
 )
 
 // DatabaseURLEnv names the Postgres URL used by these tests. Start one with
@@ -317,4 +318,8 @@ func terminateLeaseHolder(t *testing.T, pool *pgxpool.Pool, port string) {
 	if err != nil || n != 1 {
 		t.Fatalf("terminated %d lease holders, err %v", n, err)
 	}
+}
+
+func TestPlayerStoreContract(t *testing.T) {
+	playercontract.Run(t, func(t *testing.T) ports.PlayerStore { return NewPlayerStore(testPool(t)) })
 }
