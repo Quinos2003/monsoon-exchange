@@ -1,0 +1,177 @@
+import "./style.css";
+import { BookView } from "./bookview";
+import { formatCoins, parseCoins, parseQty } from "./money";
+import { Connection, type Level, type Outbound } from "./protocol";
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+
+interface OpenOrder {
+  id: number;
+  good: string;
+  side: string;
+  price: number;
+  qty: number;
+}
+
+const state = {
+  player: "",
+  goods: [] as string[],
+  selected: "RICE",
+  books: new Map<string, { bids: Level[]; asks: Level[] }>(),
+  orders: new Map<number, OpenOrder>(),
+  pending: new Map<string, string>(), // reqId -> good
+  reqSeq: 0,
+};
+
+let conn: Connection | null = null;
+let view: BookView | null = null;
+
+function wsURL(): string {
+  const configured = import.meta.env.VITE_WS_URL as string | undefined;
+  if (configured) return configured;
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${location.host}/ws`;
+}
+
+function nextReq(good: string): string {
+  const id = String(++state.reqSeq);
+  state.pending.set(id, good);
+  return id;
+}
+
+function coid(): string {
+  return `${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`;
+}
+
+function renderGoods(): void {
+  const ul = $("goods");
+  ul.replaceChildren(
+    ...state.goods.map((g) => {
+      const li = document.createElement("li");
+      li.textContent = g;
+      li.className = g === state.selected ? "selected" : "";
+      li.onclick = () => {
+        state.selected = g;
+        renderGoods();
+        renderBook();
+      };
+      return li;
+    }),
+  );
+  $("ticket-title").textContent = `Order ${state.selected}`;
+}
+
+function renderBook(): void {
+  const b = state.books.get(state.selected) ?? { bids: [], asks: [] };
+  void view?.render(state.selected, b.bids, b.asks);
+}
+
+function renderBalances(spendable: Record<string, number>, held: Record<string, number>): void {
+  const assets = Array.from(new Set([...Object.keys(spendable), ...Object.keys(held)])).sort();
+  const fmt = (a: string, v: number | undefined) => (v === undefined ? "" : a === "COIN" ? formatCoins(v) : String(v));
+  const rows = assets.map((a) => `<tr><td>${a}</td><td>${fmt(a, spendable[a])}</td><td class="held">${fmt(a, held[a])}</td></tr>`);
+  $("balances").innerHTML = `<tr><th></th><th>free</th><th>held</th></tr>${rows.join("")}`;
+}
+
+function renderOrders(): void {
+  const ul = $("orders");
+  ul.replaceChildren(
+    ...Array.from(state.orders.values()).map((o) => {
+      const li = document.createElement("li");
+      li.textContent = `${o.good} ${o.side} ${o.qty} @ ${formatCoins(o.price)} `;
+      const btn = document.createElement("button");
+      btn.textContent = "cancel";
+      btn.onclick = () => conn?.send({ type: "cancel", reqId: nextReq(o.good), good: o.good, orderId: o.id });
+      li.appendChild(btn);
+      return li;
+    }),
+  );
+}
+
+function tape(text: string): void {
+  const el = $("tape");
+  const line = document.createElement("div");
+  line.textContent = text;
+  el.prepend(line);
+  while (el.childElementCount > 30) el.lastElementChild?.remove();
+}
+
+function onMessage(m: Outbound): void {
+  switch (m.type) {
+    case "welcome":
+      state.player = m.player;
+      state.goods = m.goods;
+      $("who").textContent = `${m.player} @ ${m.port}`;
+      $("login").hidden = true;
+      $("app").hidden = false;
+      renderGoods();
+      break;
+    case "balances":
+      renderBalances(m.spendable, m.held);
+      break;
+    case "book":
+      state.books.set(m.good, { bids: m.bids, asks: m.asks });
+      if (m.good === state.selected) renderBook();
+      break;
+    case "trade":
+      tape(`${m.good} ${m.side === "buy" ? "▲" : "▼"} ${m.qty} @ ${formatCoins(m.price)}`);
+      break;
+    case "ack": {
+      const good = state.pending.get(m.reqId) ?? state.selected;
+      state.pending.delete(m.reqId);
+      for (const e of m.events) {
+        if (e.kind === "rested" && e.orderId !== undefined) {
+          state.orders.set(e.orderId, { id: e.orderId, good, side: e.side ?? "", price: e.price ?? 0, qty: e.qty ?? 0 });
+        }
+        if (e.kind === "cancelled" && e.orderId !== undefined) state.orders.delete(e.orderId);
+        if (e.kind === "rejected") $("order-msg").textContent = `rejected: ${e.reason}`;
+      }
+      renderOrders();
+      break;
+    }
+    case "error":
+      if (!state.player) $("login-error").textContent = m.message;
+      else $("order-msg").textContent = `${m.code}: ${m.message}`;
+      break;
+  }
+}
+
+$("login-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const name = $<HTMLInputElement>("name").value.trim();
+  if (!/^[a-z0-9_-]{1,64}$/.test(name)) {
+    $("login-error").textContent = "use a-z, 0-9, - or _";
+    return;
+  }
+  conn = new Connection(wsURL(), onMessage, () => ($("order-msg").textContent = "disconnected; reload to rejoin"));
+  try {
+    await conn.opened();
+  } catch {
+    $("login-error").textContent = "cannot reach the exchange";
+    return;
+  }
+  view ??= new BookView($("stage"));
+  conn.send({ type: "hello", player: name });
+});
+
+$("order-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const form = ev.target as HTMLFormElement;
+  const side = (form.elements.namedItem("side") as RadioNodeList).value as "buy" | "sell";
+  const orderType = (form.elements.namedItem("otype") as RadioNodeList).value as "limit" | "market";
+  const qty = parseQty($<HTMLInputElement>("qty").value);
+  if (qty === null) return void ($("order-msg").textContent = "quantity must be a whole number above 0");
+  const msg = { type: "place" as const, reqId: nextReq(state.selected), good: state.selected, coid: coid(), side, orderType, qty };
+  if (orderType === "limit") {
+    const price = parseCoins($<HTMLInputElement>("price").value);
+    if (price === null || price === 0) return void ($("order-msg").textContent = "price like 12.50");
+    conn?.send({ ...msg, price });
+  } else if (side === "buy") {
+    const budget = parseCoins($<HTMLInputElement>("budget").value);
+    if (budget === null || budget === 0) return void ($("order-msg").textContent = "budget like 50.00");
+    conn?.send({ ...msg, budget });
+  } else {
+    conn?.send(msg);
+  }
+  $("order-msg").textContent = "sent";
+});
