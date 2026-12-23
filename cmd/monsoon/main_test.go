@@ -13,7 +13,10 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/ws"
+	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
 )
+
+func domainAsset(s string) domain.Asset { return domain.Asset(s) }
 
 type testClient struct {
 	t    *testing.T
@@ -157,5 +160,39 @@ func TestHealthz(t *testing.T) {
 	resp, err := srv.Client().Get(srv.URL + "/healthz")
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("healthz %v %v", resp, err)
+	}
+}
+
+func TestBotsProvideLiquidity(t *testing.T) {
+	srv, a := newServer(t)
+	watcher := dial(t, srv)
+	watcher.send(ws.Inbound{Type: "hello", Player: "watcher"})
+	watcher.next(ws.TypeWelcome)
+	ctx := context.Background()
+	for i := 0; i < 20; i++ {
+		for _, b := range a.bots {
+			if err := b.Step(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, g := range []string{"RICE", "INDIGO"} {
+		bids, asks, err := a.exchange.Depth(domainAsset(g), 0)
+		if err != nil || len(bids) == 0 || len(asks) == 0 {
+			t.Fatalf("%s depth %v %v %v", g, bids, asks, err)
+		}
+		if bids[0].Price >= asks[0].Price {
+			t.Fatalf("%s crossed", g)
+		}
+	}
+	// Bot orders reach connected clients through the publishing market.
+	for {
+		b := watcher.next(ws.TypeBook)
+		if len(b["bids"].([]any)) > 0 {
+			break
+		}
+	}
+	if err := a.ledger.Reconcile(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -6,6 +6,7 @@
 //	MONSOON_ADDR          listen address (default :8080)
 //	DATABASE_URL          Postgres URL; in-memory ledger when unset
 //	MONSOON_ORIGINS       comma-separated allowed browser origins (host patterns)
+//	MONSOON_BOTS          "off" disables the liquidity bots
 package main
 
 import (
@@ -22,6 +23,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/bots"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/ws"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/outbound/memory"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/outbound/postgres"
@@ -33,20 +35,25 @@ import (
 // Port is the single P1 port.
 const Port = "kaveri"
 
-// Starting purse for new players.
+// Starting purses.
 const (
 	startingCoins = 1_000 * domain.CowriesPerCoin
 	startingGoods = 50
+	botCoins      = 1_000_000 * domain.CowriesPerCoin
+	botGoods      = 20_000
+	botInterval   = time.Second
 )
 
 type config struct {
 	addr        string
 	databaseURL string
 	origins     []string
+	bots        bool
 }
 
 func configFromEnv() config {
-	c := config{addr: os.Getenv("MONSOON_ADDR"), databaseURL: os.Getenv("DATABASE_URL")}
+	c := config{addr: os.Getenv("MONSOON_ADDR"), databaseURL: os.Getenv("DATABASE_URL"),
+		bots: os.Getenv("MONSOON_BOTS") != "off"}
 	if c.addr == "" {
 		c.addr = ":8080"
 	}
@@ -63,6 +70,7 @@ type app struct {
 	handler  http.Handler
 	exchange *service.Exchange
 	ledger   *service.Ledger
+	bots     []bots.Bot
 	close    func()
 }
 
@@ -93,6 +101,11 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	}
 	faucet := service.NewFaucet(ledger, Port, startingCoins, purse)
 	gw := ws.New(exchange, ledger, faucet, goods, ws.Config{OriginPatterns: cfg.origins}, log)
+	botList, err := newBots(ctx, gw.Market(), ledger, goods)
+	if err != nil {
+		closeFn()
+		return nil, err
+	}
 
 	mux := http.NewServeMux()
 	mux.Handle("GET /ws", gw)
@@ -103,7 +116,34 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 		}
 		fmt.Fprintln(w, "ok")
 	})
-	return &app{handler: mux, exchange: exchange, ledger: ledger, close: closeFn}, nil
+	return &app{handler: mux, exchange: exchange, ledger: ledger, bots: botList, close: closeFn}, nil
+}
+
+// newBots funds and returns one market maker per good and two takers. They
+// trade through the gateway's publishing market so clients see their
+// orders.
+func newBots(ctx context.Context, market ws.Market, ledger *service.Ledger, goods []domain.Asset) ([]bots.Bot, error) {
+	purse := map[domain.Asset]int64{}
+	for _, g := range goods {
+		purse[g] = botGoods
+	}
+	faucet := service.NewFaucet(ledger, Port, botCoins, purse)
+	var out []bots.Bot
+	for i, g := range goods {
+		name := "mm-" + strings.ToLower(string(g))
+		if err := faucet.Grant(ctx, name); err != nil {
+			return nil, err
+		}
+		out = append(out, bots.NewMarketMaker(market, name, g, bots.FairPrices[g], uint64(i+1)))
+	}
+	for i := 1; i <= 2; i++ {
+		name := fmt.Sprintf("taker-%d", i)
+		if err := faucet.Grant(ctx, name); err != nil {
+			return nil, err
+		}
+		out = append(out, bots.NewTaker(market, name, goods, uint64(100+i)))
+	}
+	return out, nil
 }
 
 func main() {
@@ -125,6 +165,9 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	srv := &http.Server{Addr: cfg.addr, Handler: a.handler, ReadHeaderTimeout: 5 * time.Second}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
+	if cfg.bots {
+		go bots.Run(ctx, botInterval, log, a.bots...)
+	}
 	log.Info("listening", "addr", cfg.addr, "port", Port, "postgres", cfg.databaseURL != "")
 	select {
 	case err := <-errc:
