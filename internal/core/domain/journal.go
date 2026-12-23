@@ -197,6 +197,8 @@ func (e JournalEntry) checkTrade(ps []parsed) error {
 	var owners []string
 	var good Asset
 	for _, p := range ps {
+		// Defense in depth: the port and direction checks below already
+		// reject every entry this would, but the message is clearer.
 		if p.acct.Kind != KindPlayer && p.acct.Kind != KindHold {
 			return fail("touches only player and hold accounts")
 		}
@@ -216,7 +218,7 @@ func (e JournalEntry) checkTrade(ps []parsed) error {
 			owners = append(owners, p.acct.Owner)
 		}
 	}
-	if good == "" {
+	if good == "" { // defense in depth: the per-player check rejects these too
 		return fail("swaps coin for exactly one good")
 	}
 	if len(owners) != 2 {

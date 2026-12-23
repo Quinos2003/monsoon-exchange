@@ -109,7 +109,14 @@ go run ./cmd/monsoon         # in-memory server on :8080
 cd client && npm install && npm run dev
 ```
 
-Postgres integration tests use a local container bound to `127.0.0.1`; see `internal/adapters/outbound/postgres`.
+Postgres integration tests use a throwaway container bound to `127.0.0.1`:
+
+```
+eval "$(scripts/test-postgres.sh)"
+MONSOON_REQUIRE_POSTGRES=1 go test -race ./...
+```
+
+Without `MONSOON_TEST_DATABASE_URL` those tests skip; `MONSOON_REQUIRE_POSTGRES=1` makes them fail instead.
 
 Secrets live only in a gitignored `.env`.
 
