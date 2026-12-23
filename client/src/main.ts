@@ -136,9 +136,7 @@ function onMessage(m: Outbound): void {
   }
 }
 
-$("login-form").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const name = $<HTMLInputElement>("name").value.trim();
+async function login(name: string): Promise<void> {
   if (!/^[a-z0-9_-]{1,64}$/.test(name)) {
     $("login-error").textContent = "use a-z, 0-9, - or _";
     return;
@@ -152,7 +150,16 @@ $("login-form").addEventListener("submit", async (ev) => {
   }
   view ??= new BookView($("stage"));
   conn.send({ type: "hello", player: name });
+}
+
+$("login-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  void login($<HTMLInputElement>("name").value.trim());
 });
+
+// ?player=name logs in directly, for quick local testing.
+const preset = new URLSearchParams(location.search).get("player");
+if (preset) void login(preset);
 
 $("order-form").addEventListener("submit", (ev) => {
   ev.preventDefault();
