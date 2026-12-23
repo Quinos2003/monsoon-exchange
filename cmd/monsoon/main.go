@@ -76,6 +76,7 @@ type app struct {
 
 func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	var store ports.LedgerStore = memory.NewLedgerStore()
+	var epochs ports.EpochStore = &memory.EpochStore{}
 	closeFn := func() {}
 	if cfg.databaseURL != "" {
 		pool, err := pgxpool.New(ctx, cfg.databaseURL)
@@ -86,26 +87,20 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 			pool.Close()
 			return nil, fmt.Errorf("migrate: %w", err)
 		}
-		store, closeFn = postgres.NewLedgerStore(pool), pool.Close
+		store, epochs, closeFn = postgres.NewLedgerStore(pool), postgres.NewEpochStore(pool), pool.Close
 	}
 	ledger := service.NewLedger(store)
 	goods := domain.Goods()
-	// The event log is in memory for now; books are not recovered on
-	// restart.
-	exchange, err := service.NewExchange(Port, ledger, &memory.EventLog{}, goods)
+	// Open takes the port's epoch and returns every hold left by a previous
+	// run: orders are round-scoped. The event log is in memory (audit and
+	// replay checks within this epoch).
+	exchange, err := service.Open(ctx, Port, ledger, &memory.EventLog{}, epochs, goods)
 	if err != nil {
 		closeFn()
-		return nil, err
+		return nil, fmt.Errorf("open exchange: %w", err)
 	}
-	// Books start empty, so any hold left from a previous run is orphaned.
-	holds, err := ledger.Holds(ctx, Port)
-	if err == nil {
-		err = exchange.ReleaseOrphanHolds(ctx, holds, time.Now().UTC().Format("20060102T150405.000000000"))
-	}
-	if err != nil {
-		closeFn()
-		return nil, fmt.Errorf("release orphan holds: %w", err)
-	}
+	poolClose := closeFn
+	closeFn = func() { exchange.Close(); poolClose() }
 	purse := map[domain.Asset]int64{}
 	for _, g := range goods {
 		purse[g] = startingGoods

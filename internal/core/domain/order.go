@@ -66,6 +66,9 @@ const (
 	RejectType          = "invalid-type"
 	// RejectReuse: a client order id was reused with a different command.
 	RejectReuse = "client-order-id-reuse"
+	// RejectFunds: the exchange could not reserve the order's cost. Set by
+	// the exchange service, not the engine, and never sequenced.
+	RejectFunds = "insufficient-funds"
 )
 
 // Check returns the reject code for an invalid command, or "".
@@ -111,6 +114,10 @@ func (p PlaceOrder) Validate() error {
 	}
 	return nil
 }
+
+// Rejection returns the unsequenced Rejected event for cmd with code. The
+// exchange uses it for rejections decided outside the engine.
+func (p PlaceOrder) Rejection(code string) Event { return p.rejection(code) }
 
 // rejection builds the Rejected event for cmd, echoing only fields that
 // passed validation so oversized client input never reaches the tape.

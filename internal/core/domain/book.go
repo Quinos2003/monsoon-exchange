@@ -66,6 +66,14 @@ func (b *Book) emit(out []Event, e Event) []Event {
 	return append(out, e)
 }
 
+// Accepted reports whether (player, clientOrderID) already names an
+// accepted order, so callers can tell a resubmit from a new order before
+// committing anything for it.
+func (b *Book) Accepted(player, clientOrderID string) bool {
+	_, ok := b.accepted[clientKey{player, clientOrderID}]
+	return ok
+}
+
 // Place runs a PlaceOrder command and returns the resulting events.
 //
 // Repeating an accepted (Player, ClientOrderID) with the identical command
