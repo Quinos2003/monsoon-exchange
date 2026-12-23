@@ -4,9 +4,12 @@ package ws
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -23,6 +26,7 @@ type Market interface {
 	Place(ctx context.Context, good domain.Asset, cmd domain.PlaceOrder) ([]domain.Event, error)
 	Cancel(ctx context.Context, good domain.Asset, cmd domain.CancelOrder) ([]domain.Event, error)
 	Depth(good domain.Asset, n int) (bids, asks []domain.DepthLevel, err error)
+	Remaining(good domain.Asset, orderID uint64) int64
 }
 
 // Accounts reads balances.
@@ -30,63 +34,117 @@ type Accounts interface {
 	AccountBalances(ctx context.Context, account domain.AccountID) (map[domain.Asset]int64, error)
 }
 
-// Onboarder gives new players their starting purse (idempotent).
-type Onboarder interface {
-	Grant(ctx context.Context, player string) error
+// Auth registers and verifies players.
+type Auth interface {
+	Register(ctx context.Context, name string, secret []byte) error
+	Verify(ctx context.Context, name string, secret []byte) error
 }
 
-// Config tunes the gateway.
+// Config tunes the gateway. Zero fields take the defaults below.
 type Config struct {
 	// OriginPatterns lists allowed browser origins (host patterns, as in
-	// websocket.AcceptOptions). Empty allows same-origin only.
+	// websocket.AcceptOptions). Empty allows same-origin only. Never use
+	// "*": any site could then drive a logged-in player's session.
 	OriginPatterns []string
 	// Depth is the number of book levels sent per side.
 	Depth int
+	// MaxConns caps concurrent connections; more get HTTP 503.
+	MaxConns int
+	// CommandRate and CommandBurst bound place/cancel per connection.
+	CommandRate  float64 // per second
+	CommandBurst float64
+	// HelloRate and HelloBurst bound hello attempts per client IP.
+	HelloRate  float64 // per second
+	HelloBurst float64
+}
+
+func (c *Config) defaults() {
+	if c.Depth <= 0 {
+		c.Depth = 10
+	}
+	if c.MaxConns <= 0 {
+		c.MaxConns = 500
+	}
+	if c.CommandRate <= 0 {
+		c.CommandRate, c.CommandBurst = 20, 40
+	}
+	if c.HelloRate <= 0 {
+		c.HelloRate, c.HelloBurst = 1.0/6, 5 // 10 a minute
+	}
 }
 
 const (
 	readLimit    = 4 << 10
 	sendBuffer   = 64
 	writeTimeout = 5 * time.Second
+	secretBytes  = 32
 )
 
 // Gateway serves WebSocket clients.
+//
+// Ordering: pubMu is held from the market call through building every
+// message it causes (including book and balance snapshots) until they are
+// queued to all clients. Every client therefore sees trades in sequence
+// order and never a book or balance older than one it already has. All
+// writes to the market must go through the gateway or Market().
 type Gateway struct {
 	market   Market
 	accounts Accounts
-	faucet   Onboarder
+	auth     Auth
 	goods    []domain.Asset
 	cfg      Config
 	log      *slog.Logger
+	now      func() time.Time
 
-	mu      sync.Mutex
+	pubMu sync.Mutex
+
+	mu      sync.Mutex // guards clients, conns and hellos
 	clients map[*client]bool
+	conns   map[*websocket.Conn]bool
+	hellos  map[string]*bucket // per client IP
 }
 
 type client struct {
-	player string
-	send   chan any
+	player   string
+	ip       string
+	send     chan any
+	commands *bucket
 }
 
 // New returns a gateway for market's goods.
-func New(market Market, accounts Accounts, faucet Onboarder, goods []domain.Asset, cfg Config, log *slog.Logger) *Gateway {
-	if cfg.Depth <= 0 {
-		cfg.Depth = 10
-	}
-	return &Gateway{market: market, accounts: accounts, faucet: faucet, goods: goods, cfg: cfg, log: log,
-		clients: map[*client]bool{}}
+func New(market Market, accounts Accounts, auth Auth, goods []domain.Asset, cfg Config, log *slog.Logger) *Gateway {
+	cfg.defaults()
+	return &Gateway{market: market, accounts: accounts, auth: auth, goods: goods, cfg: cfg, log: log,
+		now: time.Now, clients: map[*client]bool{}, conns: map[*websocket.Conn]bool{}, hellos: map[string]*bucket{}}
 }
 
 // ServeHTTP upgrades the request and runs the session until it ends.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	g.mu.Lock()
+	full := len(g.conns) >= g.cfg.MaxConns
+	g.mu.Unlock()
+	if full {
+		http.Error(w, "server full", http.StatusServiceUnavailable)
+		return
+	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: g.cfg.OriginPatterns})
 	if err != nil {
 		return
 	}
 	conn.SetReadLimit(readLimit)
+	g.mu.Lock()
+	g.conns[conn] = true
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		delete(g.conns, conn)
+		g.mu.Unlock()
+	}()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	c := &client{send: make(chan any, sendBuffer)}
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	c := &client{ip: ip, send: make(chan any, sendBuffer),
+		commands: newBucket(g.cfg.CommandRate, g.cfg.CommandBurst, g.now())}
 	go g.writeLoop(ctx, cancel, conn, c.send)
 	defer g.drop(c)
 	for {
@@ -94,13 +152,27 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := wsjson.Read(ctx, conn, &in); err != nil {
 			var syntax *json.SyntaxError
 			if errors.As(err, &syntax) {
-				g.enqueue(c, Error{Type: TypeError, Code: CodeBadRequest, Message: "malformed JSON"})
+				g.fail(c, "", CodeBadRequest, err)
 				continue
 			}
 			conn.Close(websocket.StatusNormalClosure, "")
 			return
 		}
 		g.handle(ctx, c, in)
+	}
+}
+
+// Shutdown closes every connection with StatusGoingAway. Call it before
+// closing the exchange so no session acts on a closed market.
+func (g *Gateway) Shutdown() {
+	g.mu.Lock()
+	conns := make([]*websocket.Conn, 0, len(g.conns))
+	for c := range g.conns {
+		conns = append(conns, c)
+	}
+	g.mu.Unlock()
+	for _, c := range conns {
+		c.Close(websocket.StatusGoingAway, "server shutting down")
 	}
 }
 
@@ -155,8 +227,16 @@ func (g *Gateway) drop(c *client) {
 	delete(g.clients, c)
 }
 
-func (g *Gateway) fail(c *client, reqID, code, msg string) {
-	g.enqueue(c, Error{Type: TypeError, ReqID: reqID, Code: code, Message: msg})
+// fail sends the fixed message for code and logs the detail server-side.
+func (g *Gateway) fail(c *client, reqID, code string, detail error) {
+	if detail != nil {
+		level := slog.LevelInfo
+		if code == CodeInternal {
+			level = slog.LevelError
+		}
+		g.log.Log(context.Background(), level, "request failed", "player", c.player, "code", code, "err", detail)
+	}
+	g.enqueue(c, Error{Type: TypeError, ReqID: reqID, Code: code, Message: codeMessages[code]})
 }
 
 func (g *Gateway) handle(ctx context.Context, c *client, in Inbound) {
@@ -165,10 +245,16 @@ func (g *Gateway) handle(ctx context.Context, c *client, in Inbound) {
 		return
 	}
 	if c.player == "" {
-		g.fail(c, in.ReqID, CodeNeedHello, "send hello first")
+		g.fail(c, in.ReqID, CodeNeedHello, nil)
+		return
+	}
+	if !c.commands.take(g.now()) {
+		g.fail(c, in.ReqID, CodeRateLimited, nil)
 		return
 	}
 	good := domain.Asset(in.Good)
+	g.pubMu.Lock()
+	defer g.pubMu.Unlock()
 	var evs []domain.Event
 	var err error
 	switch in.Type {
@@ -180,17 +266,12 @@ func (g *Gateway) handle(ctx context.Context, c *client, in Inbound) {
 	case "cancel":
 		evs, err = g.market.Cancel(ctx, good, domain.CancelOrder{Player: c.player, OrderID: in.OrderID})
 	default:
-		g.fail(c, in.ReqID, CodeBadRequest, "unknown message type")
+		g.fail(c, in.ReqID, CodeBadRequest, nil)
 		return
 	}
 	if err != nil {
-		code := errorCode(err)
-		if code == CodeInternal {
-			g.log.Error("command failed", "player", c.player, "type", in.Type, "err", err)
-			g.fail(c, in.ReqID, code, "internal error")
-			return
-		}
-		g.fail(c, in.ReqID, code, err.Error())
+		// Events returned with an error must not be published.
+		g.fail(c, in.ReqID, errorCode(err), err)
 		return
 	}
 	ack := Ack{Type: TypeAck, ReqID: in.ReqID, Events: make([]Event, len(evs))}
@@ -198,27 +279,71 @@ func (g *Gateway) handle(ctx context.Context, c *client, in Inbound) {
 		ack.Events[i] = toEvent(e)
 	}
 	g.enqueue(c, ack)
-	g.publish(ctx, good, c.player, evs)
+	g.publishLocked(ctx, good, evs)
 }
 
+func (g *Gateway) allowHello(ip string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	b := g.hellos[ip]
+	if b == nil {
+		if len(g.hellos) > 10_000 { // bound memory: forget everyone
+			g.hellos = map[string]*bucket{}
+		}
+		b = newBucket(g.cfg.HelloRate, g.cfg.HelloBurst, g.now())
+		g.hellos[ip] = b
+	}
+	return b.take(g.now())
+}
+
+// hello registers a new name (returning its secret once) or logs in with
+// a secret. The session is bound to the name only after that succeeds.
 func (g *Gateway) hello(ctx context.Context, c *client, in Inbound) {
 	if c.player != "" {
-		g.fail(c, in.ReqID, CodeBadRequest, "already greeted")
+		g.fail(c, in.ReqID, CodeBadRequest, nil)
 		return
 	}
-	if err := g.faucet.Grant(ctx, in.Player); err != nil {
-		g.fail(c, in.ReqID, errorCode(err), "cannot open account")
+	if !g.allowHello(c.ip) {
+		g.fail(c, in.ReqID, CodeRateLimited, nil)
 		return
 	}
+	welcome := Welcome{Type: TypeWelcome, Player: in.Player, Port: g.market.Port()}
+	if in.Secret == "" {
+		secret := make([]byte, secretBytes)
+		if _, err := rand.Read(secret); err != nil {
+			g.fail(c, in.ReqID, CodeInternal, err)
+			return
+		}
+		if err := g.auth.Register(ctx, in.Player, secret); err != nil {
+			g.fail(c, in.ReqID, errorCode(err), err)
+			return
+		}
+		welcome.Secret = base64.RawURLEncoding.EncodeToString(secret)
+	} else {
+		secret, err := base64.RawURLEncoding.DecodeString(in.Secret)
+		if err == nil {
+			err = g.auth.Verify(ctx, in.Player, secret)
+		}
+		if err != nil {
+			code := errorCode(err)
+			if code != CodeInternal {
+				code = CodeBadCredentials
+			}
+			g.fail(c, in.ReqID, code, err)
+			return
+		}
+	}
+	for _, a := range g.goods {
+		welcome.Goods = append(welcome.Goods, string(a))
+	}
+	// Snapshots are taken under pubMu so nothing published later is older.
+	g.pubMu.Lock()
+	defer g.pubMu.Unlock()
 	c.player = in.Player
 	g.mu.Lock()
 	g.clients[c] = true
 	g.mu.Unlock()
-	goods := make([]string, len(g.goods))
-	for i, a := range g.goods {
-		goods[i] = string(a)
-	}
-	g.enqueue(c, Welcome{Type: TypeWelcome, Player: c.player, Port: g.market.Port(), Goods: goods})
+	g.enqueue(c, welcome)
 	g.sendBalances(ctx, c.player)
 	for _, a := range g.goods {
 		if b, ok := g.book(a); ok {
@@ -227,23 +352,39 @@ func (g *Gateway) hello(ctx context.Context, c *client, in Inbound) {
 	}
 }
 
-// publish fans out the public effects of a command: trade prints and the new
-// book to everyone, fresh balances to every player involved. Replayed and
-// unsequenced events changed nothing and are not published.
-func (g *Gateway) publish(ctx context.Context, good domain.Asset, player string, evs []domain.Event) {
-	var trades []any
-	involved := []string{player}
+// publishLocked fans out the effects of a command; pubMu must be held. Each
+// trade becomes a public print plus a private fill for each party; then the
+// new book goes to everyone and fresh balances to every player involved.
+// Replayed and unsequenced events changed nothing and are not published.
+func (g *Gateway) publishLocked(ctx context.Context, good domain.Asset, evs []domain.Event) {
+	var public []any
+	private := map[string][]any{}
+	var involved []string
+	takerLeft := map[uint64]int64{}
 	changed := false
 	for _, e := range evs {
 		if e.Replayed || e.Seq == 0 {
 			continue
 		}
 		changed = true
-		if e.Kind == domain.EvTrade {
-			trades = append(trades, Trade{Type: TypeTrade, Good: string(good), Seq: e.Seq, Price: e.Price, Qty: e.Qty, Side: sideName(e.Side)})
-			involved = append(involved, e.Maker)
-		}
-		if e.Kind == domain.EvCancelled {
+		switch e.Kind {
+		case domain.EvAccepted:
+			takerLeft[e.OrderID] = e.Qty
+			involved = append(involved, e.Player)
+		case domain.EvTrade:
+			public = append(public, Trade{Type: TypeTrade, Good: string(good), Seq: e.Seq, Price: e.Price, Qty: e.Qty, Side: sideName(e.Side)})
+			takerLeft[e.OrderID] -= e.Qty
+			makerSide := domain.Sell
+			if e.Side == domain.Sell {
+				makerSide = domain.Buy
+			}
+			private[e.Player] = append(private[e.Player], Fill{Type: TypeFill, Good: string(good), Seq: e.Seq,
+				OrderID: e.OrderID, Side: sideName(e.Side), Price: e.Price, Qty: e.Qty, Remaining: takerLeft[e.OrderID]})
+			private[e.Maker] = append(private[e.Maker], Fill{Type: TypeFill, Good: string(good), Seq: e.Seq,
+				OrderID: e.MakerOrderID, Side: sideName(makerSide), Price: e.Price, Qty: e.Qty,
+				Remaining: g.market.Remaining(good, e.MakerOrderID)})
+			involved = append(involved, e.Player, e.Maker)
+		case domain.EvCancelled, domain.EvRested, domain.EvRejected:
 			involved = append(involved, e.Player)
 		}
 	}
@@ -253,8 +394,11 @@ func (g *Gateway) publish(ctx context.Context, good domain.Asset, player string,
 	book, ok := g.book(good)
 	g.mu.Lock()
 	for c := range g.clients {
-		for _, t := range trades {
-			g.enqueueLocked(c, t)
+		for _, m := range public {
+			g.enqueueLocked(c, m)
+		}
+		for _, m := range private[c.player] {
+			g.enqueueLocked(c, m)
 		}
 		if ok {
 			g.enqueueLocked(c, book)
@@ -263,7 +407,7 @@ func (g *Gateway) publish(ctx context.Context, good domain.Asset, player string,
 	g.mu.Unlock()
 	seen := map[string]bool{}
 	for _, p := range involved {
-		if !seen[p] {
+		if p != "" && !seen[p] {
 			seen[p] = true
 			g.sendBalances(ctx, p)
 		}
@@ -300,4 +444,63 @@ func (g *Gateway) sendBalances(ctx context.Context, player string) {
 			g.enqueueLocked(c, msg)
 		}
 	}
+}
+
+// publishingMarket forwards to the gateway's market under pubMu and
+// publishes the results, so commands from other inbound adapters (bots)
+// reach clients in order with player commands.
+type publishingMarket struct{ g *Gateway }
+
+// Market returns a Market whose commands are published to connected
+// clients like those placed over WebSocket.
+func (g *Gateway) Market() Market { return publishingMarket{g} }
+
+func (m publishingMarket) Port() string { return m.g.market.Port() }
+
+func (m publishingMarket) Place(ctx context.Context, good domain.Asset, cmd domain.PlaceOrder) ([]domain.Event, error) {
+	m.g.pubMu.Lock()
+	defer m.g.pubMu.Unlock()
+	evs, err := m.g.market.Place(ctx, good, cmd)
+	if err == nil {
+		m.g.publishLocked(ctx, good, evs)
+	}
+	return evs, err
+}
+
+func (m publishingMarket) Cancel(ctx context.Context, good domain.Asset, cmd domain.CancelOrder) ([]domain.Event, error) {
+	m.g.pubMu.Lock()
+	defer m.g.pubMu.Unlock()
+	evs, err := m.g.market.Cancel(ctx, good, cmd)
+	if err == nil {
+		m.g.publishLocked(ctx, good, evs)
+	}
+	return evs, err
+}
+
+func (m publishingMarket) Depth(good domain.Asset, n int) (bids, asks []domain.DepthLevel, err error) {
+	return m.g.market.Depth(good, n)
+}
+
+func (m publishingMarket) Remaining(good domain.Asset, id uint64) int64 {
+	return m.g.market.Remaining(good, id)
+}
+
+// bucket is a token bucket refilled at rate per second up to burst.
+type bucket struct {
+	rate, burst, tokens float64
+	last                time.Time
+}
+
+func newBucket(rate, burst float64, now time.Time) *bucket {
+	return &bucket{rate: rate, burst: burst, tokens: burst, last: now}
+}
+
+func (b *bucket) take(now time.Time) bool {
+	b.tokens = min(b.burst, b.tokens+now.Sub(b.last).Seconds()*b.rate)
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
 }
