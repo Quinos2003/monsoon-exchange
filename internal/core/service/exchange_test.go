@@ -66,6 +66,20 @@ func (m *mapLedger) get(kind func(string, string) domain.AccountID, player strin
 
 var bg = context.Background()
 
+// sliceLog is an in-test ports.EventLog.
+type sliceLog struct {
+	recs []ports.MarketRecord
+	fail error
+}
+
+func (s *sliceLog) Append(_ context.Context, r ports.MarketRecord) error {
+	if s.fail != nil {
+		return s.fail
+	}
+	s.recs = append(s.recs, r)
+	return nil
+}
+
 func limitOrder(player, coid string, side domain.Side, price, qty int64) domain.PlaceOrder {
 	return domain.PlaceOrder{Player: player, ClientOrderID: coid, Side: side, Type: domain.Limit, Price: price, Qty: qty}
 }
@@ -76,7 +90,7 @@ func newTestExchange() (*Exchange, *mapLedger) {
 		l.fund(p, domain.Coin, 10_000)
 		l.fund(p, domain.Rice, 100)
 	}
-	x, err := NewExchange("kaveri", l, []domain.Asset{domain.Rice})
+	x, err := NewExchange("kaveri", l, &sliceLog{}, []domain.Asset{domain.Rice})
 	if err != nil {
 		panic(err)
 	}
@@ -217,7 +231,7 @@ func TestSettlementFailureHalts(t *testing.T) {
 }
 
 func TestNewExchangeRejectsCoinMarket(t *testing.T) {
-	if _, err := NewExchange("kaveri", newMapLedger(), []domain.Asset{domain.Coin}); err == nil {
+	if _, err := NewExchange("kaveri", newMapLedger(), &sliceLog{}, []domain.Asset{domain.Coin}); err == nil {
 		t.Fatal("coin market accepted")
 	}
 }
@@ -239,7 +253,8 @@ func TestRandomTradingConservesAndBalancesHolds(t *testing.T) {
 		l.fund(p, domain.Coin, 50_000)
 		l.fund(p, domain.Rice, 300)
 	}
-	x, err := NewExchange("kaveri", l, []domain.Asset{domain.Rice})
+	log := &sliceLog{}
+	x, err := NewExchange("kaveri", l, log, []domain.Asset{domain.Rice})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,5 +306,55 @@ func TestRandomTradingConservesAndBalancesHolds(t *testing.T) {
 	}
 	if trades < 300 {
 		t.Fatalf("only %d trades", trades)
+	}
+	// The log replays to the same events and the same book.
+	rebuilt, err := Replay("kaveri", domain.Rice, log.recs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(rebuilt.Snapshot()) != fmt.Sprint(x.books[domain.Rice].Snapshot()) {
+		t.Fatal("replayed book differs from live book")
+	}
+}
+
+func TestReplayDetectsTampering(t *testing.T) {
+	log := &sliceLog{}
+	l := newMapLedger()
+	l.fund("asha", domain.Coin, 10_000)
+	l.fund("ravi", domain.Rice, 10)
+	x, _ := NewExchange("kaveri", l, log, []domain.Asset{domain.Rice})
+	if _, err := x.Place(bg, domain.Rice, limitOrder("ravi", "s", domain.Sell, 100, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.Place(bg, domain.Rice, limitOrder("asha", "b", domain.Buy, 100, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Replay("kaveri", domain.Rice, log.recs); err != nil {
+		t.Fatal(err)
+	}
+	log.recs[1].Events[1].Qty = 3
+	if _, err := Replay("kaveri", domain.Rice, log.recs); err == nil {
+		t.Fatal("tampered log replayed cleanly")
+	}
+	if _, err := Replay("kaveri", domain.Rice, []ports.MarketRecord{{Good: domain.Rice}}); err == nil {
+		t.Fatal("record without command accepted")
+	}
+}
+
+func TestEventLogFailureHalts(t *testing.T) {
+	x, _ := newTestExchange()
+	x.log.(*sliceLog).fail = errors.New("log full")
+	if _, err := x.Place(bg, domain.Rice, limitOrder("asha", "b", domain.Buy, 100, 1)); !errors.Is(err, ErrHalted) {
+		t.Fatalf("want ErrHalted, got %v", err)
+	}
+}
+
+func TestReplaysAreNotLogged(t *testing.T) {
+	x, _ := newTestExchange()
+	cmd := limitOrder("asha", "b", domain.Buy, 100, 1)
+	mustPlace(t, x, cmd)
+	mustPlace(t, x, cmd)
+	if n := len(x.log.(*sliceLog).recs); n != 1 {
+		t.Fatalf("%d records, want 1", n)
 	}
 }

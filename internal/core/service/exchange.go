@@ -40,6 +40,7 @@ type Exchange struct {
 	port   string
 	actor  string
 	ledger ports.Ledger
+	log    ports.EventLog
 
 	mu       sync.Mutex
 	books    map[domain.Asset]*domain.Book
@@ -52,12 +53,14 @@ type orderRef struct {
 	id   uint64
 }
 
-// NewExchange opens a book for each good at port.
-func NewExchange(port string, ledger ports.Ledger, goods []domain.Asset) (*Exchange, error) {
+// NewExchange opens a book for each good at port. Every command a book
+// processes is appended to log before it is settled.
+func NewExchange(port string, ledger ports.Ledger, log ports.EventLog, goods []domain.Asset) (*Exchange, error) {
 	x := &Exchange{
 		port:     port,
 		actor:    "exchange:" + port,
 		ledger:   ledger,
+		log:      log,
 		books:    map[domain.Asset]*domain.Book{},
 		reserved: map[orderRef]*reservation{},
 	}
@@ -101,7 +104,8 @@ func (x *Exchange) Place(ctx context.Context, good domain.Asset, cmd domain.Plac
 		return nil, err
 	}
 	if err := cmd.Validate(); err != nil {
-		return b.Place(cmd), nil // the engine records the rejection
+		evs := b.Place(cmd) // the engine sequences the rejection
+		return evs, x.record(ctx, ports.MarketRecord{Good: good, Place: &cmd, Events: evs})
 	}
 	asset, amount := good, cmd.Qty
 	if cmd.Side == domain.Buy {
@@ -125,6 +129,9 @@ func (x *Exchange) Place(ctx context.Context, good domain.Asset, cmd domain.Plac
 		// the same: the reservation replayed too, so nothing to settle.
 		return evs, nil
 	}
+	if err := x.record(ctx, ports.MarketRecord{Good: good, Place: &cmd, Events: evs}); err != nil {
+		return evs, err
+	}
 	if evs[0].Kind == domain.EvAccepted {
 		x.reserved[orderRef{good, evs[0].OrderID}] = &reservation{player: cmd.Player, asset: asset, amount: amount}
 	}
@@ -140,6 +147,9 @@ func (x *Exchange) Cancel(ctx context.Context, good domain.Asset, cmd domain.Can
 		return nil, err
 	}
 	evs := b.Cancel(cmd)
+	if err := x.record(ctx, ports.MarketRecord{Good: good, Cancel: &cmd, Events: evs}); err != nil {
+		return evs, err
+	}
 	return evs, x.settle(ctx, good, b, evs)
 }
 
@@ -239,6 +249,15 @@ func (x *Exchange) release(ctx context.Context, good domain.Asset, b *domain.Boo
 	return err
 }
 
+// record appends to the event log. The engine has already applied the
+// command, so a failed append halts the exchange.
+func (x *Exchange) record(ctx context.Context, rec ports.MarketRecord) error {
+	if err := x.log.Append(ctx, rec); err != nil {
+		return x.halt(fmt.Errorf("event log: %w", err))
+	}
+	return nil
+}
+
 func (x *Exchange) halt(err error) error {
 	x.halted = err
 	return fmt.Errorf("%w: %v", ErrHalted, err)
@@ -266,4 +285,37 @@ func (x *Exchange) Reserved() map[domain.BalanceKey]int64 {
 		out[domain.BalanceKey{Account: domain.HoldAccount(x.port, r.player), Asset: r.asset}] += r.amount
 	}
 	return out
+}
+
+// Replay feeds a good's records through a fresh book and checks that every
+// command reproduces its recorded events exactly. It returns the rebuilt
+// book.
+func Replay(port string, good domain.Asset, recs []ports.MarketRecord) (*domain.Book, error) {
+	b, err := domain.NewBook(port, good)
+	if err != nil {
+		return nil, err
+	}
+	for i, r := range recs {
+		if r.Good != good {
+			return nil, fmt.Errorf("record %d is for %s, not %s", i, r.Good, good)
+		}
+		var got []domain.Event
+		switch {
+		case r.Place != nil && r.Cancel == nil:
+			got = b.Place(*r.Place)
+		case r.Cancel != nil && r.Place == nil:
+			got = b.Cancel(*r.Cancel)
+		default:
+			return nil, fmt.Errorf("record %d: need exactly one command", i)
+		}
+		if len(got) != len(r.Events) {
+			return nil, fmt.Errorf("record %d: replay produced %d events, log has %d", i, len(got), len(r.Events))
+		}
+		for j := range got {
+			if got[j] != r.Events[j] {
+				return nil, fmt.Errorf("record %d event %d: replay %v, log %v", i, j, got[j], r.Events[j])
+			}
+		}
+	}
+	return b, nil
 }
