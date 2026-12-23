@@ -39,6 +39,15 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 	t.Run("ReconcileDetectsDrift", func(t *testing.T) { drift(t, newHarness(t)) })
 }
 
+// mustTransfer wraps domain.Transfer for fixed, positive test amounts.
+func mustTransfer(key, kind string, from, to domain.AccountID, asset domain.Asset, amount int64) domain.JournalEntry {
+	e, err := domain.Transfer(key, kind, from, to, asset, amount)
+	if err != nil {
+		panic(err)
+	}
+	return e
+}
+
 func mustPost(t *testing.T, l *service.Ledger, e domain.JournalEntry) domain.Receipt {
 	t.Helper()
 	r, err := l.Post(ctx, e)
@@ -61,8 +70,8 @@ func wantBalance(t *testing.T, l *service.Ledger, a domain.AccountID, asset doma
 
 func mintAndTransfer(t *testing.T, h Harness) {
 	l := service.NewLedger(h.Store)
-	r1 := mustPost(t, l, domain.Transfer("m1", domain.EntryMint, domain.Mint, asha, domain.Coin, 1000))
-	r2 := mustPost(t, l, domain.Transfer("t1", domain.EntryTrade, asha, ravi, domain.Coin, 300))
+	r1 := mustPost(t, l, mustTransfer("m1", domain.EntryMint, domain.Mint, asha, domain.Coin, 1000))
+	r2 := mustPost(t, l, mustTransfer("t1", domain.EntryTrade, asha, ravi, domain.Coin, 300))
 	if r2.Seq <= r1.Seq {
 		t.Fatalf("sequence not increasing: %d then %d", r1.Seq, r2.Seq)
 	}
@@ -80,7 +89,7 @@ func mintAndTransfer(t *testing.T, h Harness) {
 
 func overdraft(t *testing.T, h Harness) {
 	l := service.NewLedger(h.Store)
-	mustPost(t, l, domain.Transfer("m1", domain.EntryMint, domain.Mint, asha, domain.Coin, 100))
+	mustPost(t, l, mustTransfer("m1", domain.EntryMint, domain.Mint, asha, domain.Coin, 100))
 	// Pays ravi 50 and meera 60 from asha's 100: second leg overdraws, so
 	// neither leg may apply.
 	e := domain.JournalEntry{IdempotencyKey: "split", Kind: domain.EntryTrade, Postings: []domain.Posting{
@@ -94,7 +103,7 @@ func overdraft(t *testing.T, h Harness) {
 	wantBalance(t, l, asha, domain.Coin, 100)
 	wantBalance(t, l, ravi, domain.Coin, 0)
 	// A rejected key is not consumed.
-	mustPost(t, l, domain.Transfer("m2", domain.EntryMint, domain.Mint, asha, domain.Coin, 10))
+	mustPost(t, l, mustTransfer("m2", domain.EntryMint, domain.Mint, asha, domain.Coin, 10))
 	if r := mustPost(t, l, e); r.Replayed {
 		t.Fatal("rejected entry was recorded")
 	}
@@ -103,7 +112,7 @@ func overdraft(t *testing.T, h Harness) {
 
 func replay(t *testing.T, h Harness) {
 	l := service.NewLedger(h.Store)
-	e := domain.Transfer("m1", domain.EntryMint, domain.Mint, asha, domain.Rice, 40)
+	e := mustTransfer("m1", domain.EntryMint, domain.Mint, asha, domain.Rice, 40)
 	first := mustPost(t, l, e)
 	e.Postings = []domain.Posting{e.Postings[1], e.Postings[0]} // same payload, other order
 	again := mustPost(t, l, e)
@@ -115,12 +124,26 @@ func replay(t *testing.T, h Harness) {
 
 func conflict(t *testing.T, h Harness) {
 	l := service.NewLedger(h.Store)
-	mustPost(t, l, domain.Transfer("m1", domain.EntryMint, domain.Mint, asha, domain.Rice, 40))
-	_, err := l.Post(ctx, domain.Transfer("m1", domain.EntryMint, domain.Mint, asha, domain.Rice, 41))
+	mustPost(t, l, mustTransfer("m1", domain.EntryMint, domain.Mint, asha, domain.Rice, 40))
+	_, err := l.Post(ctx, mustTransfer("m1", domain.EntryMint, domain.Mint, asha, domain.Rice, 41))
 	if !errors.Is(err, domain.ErrIdempotencyConflict) {
 		t.Fatalf("want ErrIdempotencyConflict, got %v", err)
 	}
 	wantBalance(t, l, asha, domain.Rice, 40)
+}
+
+// kindFor picks the entry kind that fits a from/to pair, or "trade" when
+// none does (the store must then reject the entry exactly as the model does).
+func kindFor(from, to domain.AccountID) string {
+	switch {
+	case from.Kind() == domain.KindSystem:
+		return domain.EntryMint
+	case from.Kind() == domain.KindPlayer && to.Kind() == domain.KindHold:
+		return domain.EntryHold
+	case from.Kind() == domain.KindHold && to.Kind() == domain.KindPlayer && from.Owner() == to.Owner():
+		return domain.EntryRelease
+	}
+	return domain.EntryTrade
 }
 
 // randomModel posts random transfers, some reusing keys, and compares the
@@ -138,10 +161,15 @@ func randomModel(t *testing.T, h Harness) {
 		if from == to {
 			continue
 		}
-		e := domain.Transfer(key, domain.EntryTrade, from, to, assets[r.IntN(2)], r.Int64N(500)+1)
+		e := mustTransfer(key, kindFor(from, to), from, to, assets[r.IntN(2)], r.Int64N(500)+1)
 		_, err := l.Post(ctx, e)
 		prev, seen := sent[key]
-		switch {
+		switch vErr := e.Validate(); {
+		case vErr != nil:
+			// Invalid entries are rejected before the key is looked up.
+			if fmt.Sprint(err) != fmt.Sprint(vErr) {
+				t.Fatalf("%s: store err %v, validate err %v", key, err, vErr)
+			}
 		case seen && prev.Fingerprint() == e.Fingerprint():
 			if err != nil {
 				t.Fatalf("replay of %s failed: %v", key, err)
@@ -152,7 +180,7 @@ func randomModel(t *testing.T, h Harness) {
 			}
 		default:
 			next, applyErr := e.Apply(model)
-			if (err == nil) != (applyErr == nil) || (err != nil && !errors.Is(err, domain.ErrInsufficientFunds)) {
+			if fmt.Sprint(err) != fmt.Sprint(applyErr) {
 				t.Fatalf("%s: store err %v, model err %v", key, err, applyErr)
 			}
 			if err == nil {
@@ -177,7 +205,7 @@ func concurrent(t *testing.T, h Harness) {
 	l := service.NewLedger(h.Store)
 	players := []domain.AccountID{asha, ravi, domain.PlayerAccount("kaveri", "meera"), domain.PlayerAccount("kaveri", "dev")}
 	for i, p := range players {
-		mustPost(t, l, domain.Transfer(fmt.Sprintf("seed%d", i), domain.EntryMint, domain.Mint, p, domain.Coin, 1000))
+		mustPost(t, l, mustTransfer(fmt.Sprintf("seed%d", i), domain.EntryMint, domain.Mint, p, domain.Coin, 1000))
 	}
 	var wg sync.WaitGroup
 	for w := 0; w < 8; w++ {
@@ -193,7 +221,7 @@ func concurrent(t *testing.T, h Harness) {
 				// Keys collide across workers on purpose; the payload is a
 				// function of the key so collisions are honest retries.
 				k := r.IntN(120)
-				e := domain.Transfer(fmt.Sprintf("c%d", k), domain.EntryTrade,
+				e := mustTransfer(fmt.Sprintf("c%d", k), domain.EntryTrade,
 					players[k%4], players[(k+1)%4], domain.Coin, int64(k%7+1))
 				_, err := l.Post(ctx, e)
 				if err != nil && !errors.Is(err, domain.ErrInsufficientFunds) {
@@ -228,7 +256,7 @@ func drift(t *testing.T, h Harness) {
 		t.Skip("store offers no corruption hook")
 	}
 	l := service.NewLedger(h.Store)
-	mustPost(t, l, domain.Transfer("m1", domain.EntryMint, domain.Mint, asha, domain.Coin, 100))
+	mustPost(t, l, mustTransfer("m1", domain.EntryMint, domain.Mint, asha, domain.Coin, 100))
 	h.Corrupt(domain.BalanceKey{Account: asha, Asset: domain.Coin}, 150)
 	if err := l.Reconcile(ctx); !errors.Is(err, service.ErrReconciliation) {
 		t.Fatalf("want ErrReconciliation, got %v", err)

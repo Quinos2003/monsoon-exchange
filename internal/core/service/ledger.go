@@ -51,8 +51,8 @@ func (l *Ledger) post(ctx context.Context, e domain.JournalEntry, fp string) (do
 			return err
 		}
 		if found {
-			if prev.Fingerprint != fp {
-				return fmt.Errorf("%w: %q", domain.ErrIdempotencyConflict, e.IdempotencyKey)
+			if _, err := e.Replay(prev.Fingerprint); err != nil {
+				return err
 			}
 			r = domain.Receipt{Seq: prev.Seq, Replayed: true}
 			return nil
