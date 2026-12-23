@@ -1,0 +1,405 @@
+package domain
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"math"
+	"slices"
+	"sort"
+	"strconv"
+)
+
+// Posting moves Amount of Asset into (positive) or out of (negative) Account.
+type Posting struct {
+	Account AccountID
+	Asset   Asset
+	Amount  int64
+}
+
+// BalanceKey identifies one balance: an account's holding of one asset.
+type BalanceKey struct {
+	Account AccountID
+	Asset   Asset
+}
+
+func (k BalanceKey) less(o BalanceKey) bool {
+	if k.Account != o.Account {
+		return k.Account < o.Account
+	}
+	return k.Asset < o.Asset
+}
+
+// JournalEntry is one atomic, balanced set of postings.
+//
+// IdempotencyKey makes posting safe to retry. Keys are derived by the server
+// from the actor and the command (for example "fill:kaveri:RICE:42"), never
+// taken raw from a client. The key is not part of the fingerprint. A rejected
+// entry is not recorded, so its key may be used again.
+type JournalEntry struct {
+	IdempotencyKey string
+	Kind           string
+	Postings       []Posting
+}
+
+// Entry kinds. Each kind restricts which accounts it may touch; see
+// checkKind.
+const (
+	EntryMint    = "mint"
+	EntryTrade   = "trade"
+	EntryHold    = "hold"
+	EntryRelease = "release"
+)
+
+var knownKinds = map[string]bool{EntryMint: true, EntryTrade: true, EntryHold: true, EntryRelease: true}
+
+// MaxPostings caps the size of a single entry.
+const MaxPostings = 64
+
+// parsed is a posting with its account already parsed.
+type parsed struct {
+	Posting
+	acct Account
+}
+
+// Validate checks that the entry is well formed, touches each balance at most
+// once, balances per asset, and respects its kind's shape. The verdict does
+// not depend on posting order.
+func (e JournalEntry) Validate() error {
+	_, err := e.validate()
+	return err
+}
+
+func (e JournalEntry) validate() ([]parsed, error) {
+	if e.IdempotencyKey == "" || len(e.IdempotencyKey) > 200 {
+		return nil, fmt.Errorf("%w: idempotency key must be 1-200 bytes", ErrInvalidEntry)
+	}
+	if !knownKinds[e.Kind] {
+		return nil, fmt.Errorf("%w: unknown kind %q", ErrInvalidEntry, e.Kind)
+	}
+	if len(e.Postings) < 2 || len(e.Postings) > MaxPostings {
+		return nil, fmt.Errorf("%w: needs 2-%d postings, got %d", ErrInvalidEntry, MaxPostings, len(e.Postings))
+	}
+	ps := make([]parsed, 0, len(e.Postings))
+	seen := make(map[BalanceKey]bool, len(e.Postings))
+	for _, p := range e.sorted() {
+		acct, err := ParseAccount(p.Account)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.Asset.Validate(); err != nil {
+			return nil, err
+		}
+		if p.Amount == 0 || p.Amount == math.MinInt64 {
+			return nil, fmt.Errorf("%w: amount %d to %s is not allowed", ErrInvalidEntry, p.Amount, p.Account)
+		}
+		k := BalanceKey{p.Account, p.Asset}
+		if seen[k] {
+			return nil, fmt.Errorf("%w: %s %s posted more than once", ErrInvalidEntry, p.Account, p.Asset)
+		}
+		seen[k] = true
+		ps = append(ps, parsed{p, acct})
+	}
+	if err := e.checkBalanced(); err != nil {
+		return nil, err
+	}
+	if err := e.checkKind(ps); err != nil {
+		return nil, err
+	}
+	return ps, nil
+}
+
+// checkBalanced sums credits and debits per asset separately. Each partial
+// sum is monotonic, so overflow detection does not depend on order.
+func (e JournalEntry) checkBalanced() error {
+	type sums struct{ in, out int64 }
+	per := map[Asset]*sums{}
+	for _, p := range e.sorted() {
+		s := per[p.Asset]
+		if s == nil {
+			s = &sums{}
+			per[p.Asset] = s
+		}
+		var ok bool
+		if p.Amount > 0 {
+			s.in, ok = addChecked(s.in, p.Amount)
+		} else {
+			s.out, ok = addChecked(s.out, p.Amount)
+		}
+		if !ok {
+			return fmt.Errorf("%w: %s amounts overflow", ErrInvalidEntry, p.Asset)
+		}
+	}
+	assets := make([]Asset, 0, len(per))
+	for a := range per {
+		assets = append(assets, a)
+	}
+	sort.Slice(assets, func(i, j int) bool { return assets[i] < assets[j] })
+	for _, a := range assets {
+		if s := per[a]; s.in+s.out != 0 {
+			return fmt.Errorf("%w: %s credits %d, debits %d", ErrUnbalancedEntry, a, s.in, s.out)
+		}
+	}
+	return nil
+}
+
+// checkKind enforces each kind's shape:
+//
+//   - mint: debits only system accounts, credits only player accounts.
+//   - trade: see checkTrade.
+//   - hold: one player's spendable account to the same player's hold
+//     account at the same port.
+//   - release: the reverse of hold.
+func (e JournalEntry) checkKind(ps []parsed) error {
+	bad := func(p parsed, why string) error {
+		return fmt.Errorf("%w: %s entry cannot %s %s: %s", ErrInvalidEntry, e.Kind, verb(p.Posting), p.Account, why)
+	}
+	switch e.Kind {
+	case EntryMint:
+		for _, p := range ps {
+			if p.Amount < 0 && p.acct.Kind != KindSystem {
+				return bad(p, "only system accounts fund a mint")
+			}
+			if p.Amount > 0 && p.acct.Kind != KindPlayer {
+				return bad(p, "mints credit player accounts only")
+			}
+		}
+	case EntryTrade:
+		return e.checkTrade(ps)
+	case EntryHold, EntryRelease:
+		from, to := KindPlayer, KindHold
+		if e.Kind == EntryRelease {
+			from, to = KindHold, KindPlayer
+		}
+		for _, p := range ps {
+			want := to
+			if p.Amount < 0 {
+				want = from
+			}
+			if p.acct.Kind != want {
+				return bad(p, "wrong account kind")
+			}
+			if p.acct.Port != ps[0].acct.Port || p.acct.Owner != ps[0].acct.Owner {
+				return bad(p, "holds stay with one player at one port")
+			}
+		}
+	}
+	return nil
+}
+
+// checkTrade requires the shape of one fill: exactly two players at one
+// port swap coin for exactly one good. Each player only pays out of their own
+// spendable or hold account, only receives into their spendable account,
+// and pays one asset while receiving the other.
+func (e JournalEntry) checkTrade(ps []parsed) error {
+	fail := func(why string) error { return fmt.Errorf("%w: trade %s", ErrInvalidEntry, why) }
+	port := ps[0].acct.Port
+	var owners []string
+	var good Asset
+	for _, p := range ps {
+		if p.acct.Kind != KindPlayer && p.acct.Kind != KindHold {
+			return fail("touches only player and hold accounts")
+		}
+		if p.acct.Port != port {
+			return fail("settles within one port")
+		}
+		if p.Amount > 0 && p.acct.Kind != KindPlayer {
+			return fail("credits player accounts only")
+		}
+		if p.Asset != Coin {
+			if good != "" && good != p.Asset {
+				return fail("swaps coin for exactly one good")
+			}
+			good = p.Asset
+		}
+		if !slices.Contains(owners, p.acct.Owner) {
+			owners = append(owners, p.acct.Owner)
+		}
+	}
+	if good == "" {
+		return fail("swaps coin for exactly one good")
+	}
+	if len(owners) != 2 {
+		return fail("is between exactly two players")
+	}
+	for _, o := range owners {
+		var coinSign, goodSign int
+		for _, p := range ps {
+			if p.acct.Owner != o {
+				continue
+			}
+			sign := 1
+			if p.Amount < 0 {
+				sign = -1
+			}
+			dst := &coinSign
+			if p.Asset != Coin {
+				dst = &goodSign
+			}
+			if *dst != 0 && *dst != sign {
+				return fail("cannot both pay and receive one asset for one player")
+			}
+			*dst = sign
+		}
+		if coinSign == 0 || goodSign == 0 || coinSign == goodSign {
+			return fail("must have each player pay one asset and receive the other")
+		}
+	}
+	return nil
+}
+
+func verb(p Posting) string {
+	if p.Amount < 0 {
+		return "debit"
+	}
+	return "credit"
+}
+
+// sorted returns the postings ordered by balance key, then amount.
+func (e JournalEntry) sorted() []Posting {
+	ps := append([]Posting(nil), e.Postings...)
+	sort.Slice(ps, func(i, j int) bool {
+		ki, kj := BalanceKey{ps[i].Account, ps[i].Asset}, BalanceKey{ps[j].Account, ps[j].Asset}
+		if ki != kj {
+			return ki.less(kj)
+		}
+		return ps[i].Amount < ps[j].Amount
+	})
+	return ps
+}
+
+// Fingerprint is a canonical hash of the entry's kind and postings, used to
+// tell an honest retry from a reused idempotency key. Every field is length
+// prefixed, so no choice of strings can make two different payloads encode
+// the same; the posting count is redundant with that but kept as a framing
+// check. Posting order does not matter.
+func (e JournalEntry) Fingerprint() string {
+	var b []byte
+	field := func(s string) {
+		b = strconv.AppendInt(b, int64(len(s)), 10)
+		b = append(b, ':')
+		b = append(b, s...)
+	}
+	field(e.Kind)
+	b = strconv.AppendInt(b, int64(len(e.Postings)), 10)
+	b = append(b, ';')
+	for _, p := range e.sorted() {
+		field(string(p.Account))
+		field(string(p.Asset))
+		field(strconv.FormatInt(p.Amount, 10))
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// Replay decides what to do when e's idempotency key is already committed
+// with fingerprint stored: the same payload is a replay, anything else is a
+// conflict.
+func (e JournalEntry) Replay(stored string) (bool, error) {
+	if stored == e.Fingerprint() {
+		return true, nil
+	}
+	return false, fmt.Errorf("%w: %q", ErrIdempotencyConflict, e.IdempotencyKey)
+}
+
+// Keys returns the distinct balances the entry touches, sorted so that
+// callers lock them in a stable order.
+func (e JournalEntry) Keys() []BalanceKey {
+	seen := map[BalanceKey]bool{}
+	var keys []BalanceKey
+	for _, p := range e.Postings {
+		k := BalanceKey{p.Account, p.Asset}
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].less(keys[j]) })
+	return keys
+}
+
+// Apply validates e and returns the balances after applying it to current,
+// which must hold the current value of every key in e.Keys() (missing keys
+// count as zero). Only the final balances are checked: an entry is rejected
+// if any account that may not go negative would end negative.
+func (e JournalEntry) Apply(current map[BalanceKey]int64) (map[BalanceKey]int64, error) {
+	ps, err := e.validate()
+	if err != nil {
+		return nil, err
+	}
+	// validate guarantees one posting per key, so each balance gets exactly
+	// one addition and the result is order independent.
+	next := make(map[BalanceKey]int64, len(ps))
+	for _, p := range ps {
+		k := BalanceKey{p.Account, p.Asset}
+		v, ok := addChecked(current[k], p.Amount)
+		if !ok {
+			return nil, fmt.Errorf("%w: balance overflow on %s %s", ErrInvalidEntry, k.Account, k.Asset)
+		}
+		if v < 0 && !p.acct.MayGoNegative() {
+			return nil, fmt.Errorf("%w: %s would hold %d %s", ErrInsufficientFunds, k.Account, v, k.Asset)
+		}
+		next[k] = v
+	}
+	return next, nil
+}
+
+func addChecked(a, b int64) (int64, bool) {
+	s := a + b
+	if (b > 0 && s < a) || (b < 0 && s > a) {
+		return 0, false
+	}
+	return s, true
+}
+
+// Transfer builds a two-posting entry moving amount (> 0) of asset from one
+// account to another. The result still needs Validate for kind rules.
+func Transfer(key, kind string, from, to AccountID, asset Asset, amount int64) (JournalEntry, error) {
+	if amount <= 0 {
+		return JournalEntry{}, fmt.Errorf("%w: transfer amount must be positive, got %d", ErrInvalidEntry, amount)
+	}
+	return JournalEntry{
+		IdempotencyKey: key,
+		Kind:           kind,
+		Postings: []Posting{
+			{Account: from, Asset: asset, Amount: -amount},
+			{Account: to, Asset: asset, Amount: amount},
+		},
+	}, nil
+}
+
+// Fill describes one match: buyer pays Coin cowries to seller for Qty units
+// of Good at Port. The From*Hold flags say whether each side pays out of its
+// order reservation or its spendable balance.
+type Fill struct {
+	Port           string
+	Buyer, Seller  string
+	Good           Asset
+	Qty, Coin      int64
+	BuyerFromHold  bool
+	SellerFromHold bool
+}
+
+// Entry builds the four-posting trade entry for f.
+func (f Fill) Entry(key string) (JournalEntry, error) {
+	if f.Qty <= 0 || f.Coin <= 0 {
+		return JournalEntry{}, fmt.Errorf("%w: fill needs positive qty and coin, got %d and %d", ErrInvalidEntry, f.Qty, f.Coin)
+	}
+	src := func(owner string, hold bool) AccountID {
+		if hold {
+			return HoldAccount(f.Port, owner)
+		}
+		return PlayerAccount(f.Port, owner)
+	}
+	e := JournalEntry{
+		IdempotencyKey: key,
+		Kind:           EntryTrade,
+		Postings: []Posting{
+			{Account: src(f.Buyer, f.BuyerFromHold), Asset: Coin, Amount: -f.Coin},
+			{Account: PlayerAccount(f.Port, f.Seller), Asset: Coin, Amount: f.Coin},
+			{Account: src(f.Seller, f.SellerFromHold), Asset: f.Good, Amount: -f.Qty},
+			{Account: PlayerAccount(f.Port, f.Buyer), Asset: f.Good, Amount: f.Qty},
+		},
+	}
+	return e, e.Validate()
+}
