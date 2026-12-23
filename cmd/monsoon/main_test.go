@@ -2,17 +2,21 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/ws"
+	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
 )
 
 type testClient struct {
@@ -157,5 +161,65 @@ func TestHealthz(t *testing.T) {
 	resp, err := srv.Client().Get(srv.URL + "/healthz")
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("healthz %v %v", resp, err)
+	}
+}
+
+// TestRestartReleasesOrphanHolds runs against Postgres: an order rests, the
+// process "restarts" (a second build on the same database), and the hold
+// returns to the player because the new books know no orders.
+func TestRestartReleasesOrphanHolds(t *testing.T) {
+	url := os.Getenv("MONSOON_TEST_DATABASE_URL")
+	if url == "" {
+		if os.Getenv("MONSOON_REQUIRE_POSTGRES") == "1" {
+			t.Fatal("MONSOON_REQUIRE_POSTGRES=1 but MONSOON_TEST_DATABASE_URL is not set")
+		}
+		t.Skip("MONSOON_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	admin, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	schema := fmt.Sprintf("cmd_%d", time.Now().UnixNano())
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE") //nolint:errcheck
+	sep := "?"
+	if strings.Contains(url, "?") {
+		sep = "&"
+	}
+	cfg := config{databaseURL: url + sep + "search_path=" + schema}
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	first, err := build(ctx, cfg, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, _ := domain.Transfer("seed", domain.EntryMint, domain.Mint, domain.PlayerAccount(Port, "asha"), domain.Coin, 1000)
+	if _, err := first.ledger.Post(ctx, "test", grant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.exchange.Place(ctx, domain.Rice, domain.PlaceOrder{Player: "asha", ClientOrderID: "x",
+		Side: domain.Buy, Type: domain.Limit, Price: 100, Qty: 7}); err != nil {
+		t.Fatal(err)
+	}
+	held, _ := first.ledger.Balance(ctx, domain.HoldAccount(Port, "asha"), domain.Coin)
+	first.close()
+	if held != 700 {
+		t.Fatalf("held %d before restart", held)
+	}
+
+	second, err := build(ctx, cfg, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.close()
+	if h, _ := second.ledger.Balance(ctx, domain.HoldAccount(Port, "asha"), domain.Coin); h != 0 {
+		t.Fatalf("hold %d survived restart", h)
+	}
+	if err := second.ledger.Reconcile(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

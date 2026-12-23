@@ -89,6 +89,15 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 		closeFn()
 		return nil, err
 	}
+	// Books start empty, so any hold left from a previous run is orphaned.
+	holds, err := ledger.Holds(ctx, Port)
+	if err == nil {
+		err = exchange.ReleaseOrphanHolds(ctx, holds, time.Now().UTC().Format("20060102T150405.000000000"))
+	}
+	if err != nil {
+		closeFn()
+		return nil, fmt.Errorf("release orphan holds: %w", err)
+	}
 	purse := map[domain.Asset]int64{}
 	for _, g := range goods {
 		purse[g] = startingGoods
