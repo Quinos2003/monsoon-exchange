@@ -457,3 +457,27 @@ func (x *Exchange) Book(good domain.Asset) *domain.Book {
 	defer x.mu.Unlock()
 	return x.books[good]
 }
+
+// Alive reports whether the exchange can still act: not halted and still
+// holding its port lease. It is cheap enough for a health check.
+func (x *Exchange) Alive(ctx context.Context) error {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.halted != nil {
+		return fmt.Errorf("%w: %w", ErrHalted, x.halted)
+	}
+	return x.lease.Alive(ctx)
+}
+
+// Remaining returns how much of order id still rests in good's book, or 0
+// if it no longer rests.
+func (x *Exchange) Remaining(good domain.Asset, id uint64) int64 {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if b, ok := x.books[good]; ok {
+		if o, resting := b.Order(id); resting {
+			return o.Remaining
+		}
+	}
+	return 0
+}

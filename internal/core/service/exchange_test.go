@@ -467,3 +467,22 @@ func TestLeaseLostAfterEngineStopsSettlement(t *testing.T) {
 		t.Fatal("trade settled after the lease was lost")
 	}
 }
+
+func TestAliveAndRemaining(t *testing.T) {
+	x, _ := newTestExchange()
+	if err := x.Alive(bg); err != nil {
+		t.Fatal(err)
+	}
+	evs := mustPlace(t, x, limitOrder("ravi", "s", domain.Sell, 100, 5))
+	mustPlace(t, x, limitOrder("asha", "b", domain.Buy, 100, 2))
+	if r := x.Remaining(domain.Rice, evs[0].OrderID); r != 3 {
+		t.Fatalf("remaining %d", r)
+	}
+	if x.Remaining(domain.Rice, 999) != 0 || x.Remaining(domain.Salt, 1) != 0 {
+		t.Fatal("unknown order has a remainder")
+	}
+	x.Close()
+	if err := x.Alive(bg); !errors.Is(err, ports.ErrLeaseLost) {
+		t.Fatalf("closed exchange alive: %v", err)
+	}
+}
