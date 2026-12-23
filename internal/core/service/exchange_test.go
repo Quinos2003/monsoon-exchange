@@ -358,3 +358,31 @@ func TestReplaysAreNotLogged(t *testing.T) {
 		t.Fatalf("%d records, want 1", n)
 	}
 }
+
+func TestReleaseOrphanHolds(t *testing.T) {
+	x, l := newTestExchange()
+	mustPlace(t, x, limitOrder("asha", "b", domain.Buy, 100, 3))
+	mustPlace(t, x, limitOrder("ravi", "s", domain.Sell, 200, 4))
+	holds := map[domain.BalanceKey]int64{}
+	for k, v := range l.bal {
+		if k.Account.Kind() == domain.KindHold && v != 0 {
+			holds[k] = v
+		}
+	}
+	if err := x.ReleaseOrphanHolds(bg, holds, "b1"); err == nil {
+		t.Fatal("released holds of live orders")
+	}
+	// A fresh exchange after a restart knows no orders.
+	fresh, _ := NewExchange("kaveri", l, &sliceLog{}, []domain.Asset{domain.Rice})
+	if err := fresh.ReleaseOrphanHolds(bg, holds, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	if l.get(domain.HoldAccount, "asha", domain.Coin) != 0 || l.get(domain.PlayerAccount, "asha", domain.Coin) != 10_000 ||
+		l.get(domain.HoldAccount, "ravi", domain.Rice) != 0 || l.get(domain.PlayerAccount, "ravi", domain.Rice) != 100 {
+		t.Fatalf("holds not released: %v", l.bal)
+	}
+	// Same boot id again is a replay.
+	if err := fresh.ReleaseOrphanHolds(bg, holds, "b1"); err != nil {
+		t.Fatal(err)
+	}
+}
