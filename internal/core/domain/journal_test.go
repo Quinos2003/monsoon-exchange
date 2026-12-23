@@ -84,6 +84,10 @@ func TestKindRules(t *testing.T) {
 		{"rice for rice", entry(EntryTrade, Posting{asha, Rice, -5}, Posting{ravi, Rice, 5}), false},
 		{"two goods", entry(EntryTrade, Posting{asha, Salt, -5}, Posting{ravi, Salt, 5}, Posting{ravi, Rice, -1}, Posting{asha, Rice, 1}), false},
 		{"three players", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{ravi, Coin, 3}, Posting{meera, Coin, 2}, Posting{ravi, Rice, -1}, Posting{asha, Rice, 1}), false},
+		{"pays and receives coin", entry(EntryTrade, Posting{ashaHold, Coin, -3}, Posting{asha, Coin, 10}, Posting{ravi, Coin, -7}, Posting{ravi, Rice, -1}, Posting{asha, Rice, 1}), false},
+		{"system leg", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{sink, Coin, 5}, Posting{ravi, Rice, -1}, Posting{asha, Rice, 1}), false},
+		{"three owners balanced", entry(EntryTrade, Posting{asha, Coin, -6}, Posting{ravi, Coin, 3}, Posting{meera, Coin, 3}, Posting{ravi, Rice, -1}, Posting{meera, Rice, -1}, Posting{asha, Rice, 2}), false},
+		{"no good", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{ravi, Coin, 5}), false},
 		{"pays both assets", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{ravi, Coin, 5}, Posting{asha, Rice, -1}, Posting{ravi, Rice, 1}), false},
 		{"hold own", entry(EntryHold, Posting{asha, Coin, -5}, Posting{ashaHold, Coin, 5}), true},
 		{"hold other player", entry(EntryHold, Posting{asha, Coin, -5}, Posting{raviHold, Coin, 5}), false},
@@ -127,6 +131,13 @@ func TestFillEntry(t *testing.T) {
 		if _, err := f.Entry("k"); !errors.Is(err, ErrInvalidEntry) {
 			t.Errorf("%+v: want ErrInvalidEntry, got %v", f, err)
 		}
+	}
+}
+
+func TestFillRejectsReservedPlayer(t *testing.T) {
+	f := Fill{Port: "kaveri", Buyer: ReservedPlayer, Seller: "ravi", Good: Rice, Qty: 1, Coin: 1}
+	if _, err := f.Entry("k"); !errors.Is(err, ErrInvalidAccount) {
+		t.Fatalf("want ErrInvalidAccount, got %v", err)
 	}
 }
 
