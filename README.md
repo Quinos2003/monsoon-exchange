@@ -126,7 +126,8 @@ Server settings (all optional):
 | `DATABASE_URL` | unset | Postgres; in-memory stores when unset |
 | `MONSOON_ORIGINS` | same-origin only | comma-separated browser origin host patterns; never `*` |
 | `MONSOON_FAUCET` | off | `1` grants each new player one starting purse |
-| `MONSOON_MAX_PLAYERS` | `1000` | registration cap |
+| `MONSOON_MAX_PLAYERS` | `1000` | registration cap (bots not counted) |
+| `MONSOON_BOTS` | on | `off` stops the liquidity bots trading; their names stay reserved |
 
 Players register by saying hello with a new name; the welcome carries a secret shown once, which every later hello must present.
 
