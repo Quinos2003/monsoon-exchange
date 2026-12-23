@@ -48,6 +48,17 @@ func mustTransfer(key, kind string, from, to domain.AccountID, asset domain.Asse
 	return e
 }
 
+// fill builds a trade where buyer pays coin to seller for qty rice at kaveri,
+// both paying from spendable balances.
+func fill(key string, buyer, seller domain.AccountID, qty, coin int64) domain.JournalEntry {
+	e, err := domain.Fill{Port: "kaveri", Buyer: buyer.Owner(), Seller: seller.Owner(),
+		Good: domain.Rice, Qty: qty, Coin: coin}.Entry(key)
+	if err != nil {
+		panic(err)
+	}
+	return e
+}
+
 func mustPost(t *testing.T, l *service.Ledger, e domain.JournalEntry) domain.Receipt {
 	t.Helper()
 	r, err := l.Post(ctx, e)
@@ -71,15 +82,17 @@ func wantBalance(t *testing.T, l *service.Ledger, a domain.AccountID, asset doma
 func mintAndTransfer(t *testing.T, h Harness) {
 	l := service.NewLedger(h.Store)
 	r1 := mustPost(t, l, mustTransfer("m1", domain.EntryMint, domain.Mint, asha, domain.Coin, 1000))
-	r2 := mustPost(t, l, mustTransfer("t1", domain.EntryTrade, asha, ravi, domain.Coin, 300))
+	mustPost(t, l, mustTransfer("m2", domain.EntryMint, domain.Mint, ravi, domain.Rice, 5))
+	r2 := mustPost(t, l, fill("t1", asha, ravi, 2, 300))
 	if r2.Seq <= r1.Seq {
 		t.Fatalf("sequence not increasing: %d then %d", r1.Seq, r2.Seq)
 	}
 	wantBalance(t, l, asha, domain.Coin, 700)
 	wantBalance(t, l, ravi, domain.Coin, 300)
+	wantBalance(t, l, ravi, domain.Rice, 3)
 	wantBalance(t, l, domain.Mint, domain.Coin, -1000)
 	bals, err := l.AccountBalances(ctx, asha)
-	if err != nil || len(bals) != 1 || bals[domain.Coin] != 700 {
+	if err != nil || len(bals) != 2 || bals[domain.Coin] != 700 || bals[domain.Rice] != 2 {
 		t.Fatalf("AccountBalances = %v, %v", bals, err)
 	}
 	if err := l.Reconcile(ctx); err != nil {
@@ -90,18 +103,17 @@ func mintAndTransfer(t *testing.T, h Harness) {
 func overdraft(t *testing.T, h Harness) {
 	l := service.NewLedger(h.Store)
 	mustPost(t, l, mustTransfer("m1", domain.EntryMint, domain.Mint, asha, domain.Coin, 100))
-	// Pays ravi 50 and meera 60 from asha's 100: second leg overdraws, so
-	// neither leg may apply.
-	e := domain.JournalEntry{IdempotencyKey: "split", Kind: domain.EntryTrade, Postings: []domain.Posting{
-		{Account: asha, Asset: domain.Coin, Amount: -110},
-		{Account: ravi, Asset: domain.Coin, Amount: 50},
-		{Account: domain.PlayerAccount("kaveri", "meera"), Asset: domain.Coin, Amount: 60},
-	}}
+	mustPost(t, l, mustTransfer("m0", domain.EntryMint, domain.Mint, ravi, domain.Rice, 4))
+	// asha buys 4 rice for 110 but holds 100: the coin leg overdraws, so the
+	// rice leg must not apply either.
+	e := fill("split", asha, ravi, 4, 110)
 	if _, err := l.Post(ctx, e); !errors.Is(err, domain.ErrInsufficientFunds) {
 		t.Fatalf("want ErrInsufficientFunds, got %v", err)
 	}
 	wantBalance(t, l, asha, domain.Coin, 100)
 	wantBalance(t, l, ravi, domain.Coin, 0)
+	wantBalance(t, l, ravi, domain.Rice, 4)
+	wantBalance(t, l, asha, domain.Rice, 0)
 	// A rejected key is not consumed.
 	mustPost(t, l, mustTransfer("m2", domain.EntryMint, domain.Mint, asha, domain.Coin, 10))
 	if r := mustPost(t, l, e); r.Replayed {
@@ -152,16 +164,22 @@ func randomModel(t *testing.T, h Harness) {
 	l := service.NewLedger(h.Store)
 	r := rand.New(rand.NewPCG(7, 11))
 	accounts := []domain.AccountID{domain.Mint, asha, ravi, domain.HoldAccount("kaveri", "asha")}
-	assets := []domain.Asset{domain.Coin, domain.Salt}
+	assets := []domain.Asset{domain.Coin, domain.Rice}
 	model := map[domain.BalanceKey]int64{}
 	sent := map[string]domain.JournalEntry{}
+	applied := map[string]int{}
 	for i := 0; i < 400; i++ {
 		key := fmt.Sprintf("k%d", r.IntN(300))
 		from, to := accounts[r.IntN(len(accounts))], accounts[r.IntN(len(accounts))]
 		if from == to {
 			continue
 		}
-		e := mustTransfer(key, kindFor(from, to), from, to, assets[r.IntN(2)], r.Int64N(500)+1)
+		var e domain.JournalEntry
+		if from.Kind() == domain.KindPlayer && to.Kind() == domain.KindPlayer && r.IntN(2) == 0 {
+			e = fill(key, from, to, r.Int64N(5)+1, r.Int64N(500)+1)
+		} else {
+			e = mustTransfer(key, kindFor(from, to), from, to, assets[r.IntN(2)], r.Int64N(500)+1)
+		}
 		_, err := l.Post(ctx, e)
 		prev, seen := sent[key]
 		switch vErr := e.Validate(); {
@@ -188,7 +206,13 @@ func randomModel(t *testing.T, h Harness) {
 					model[k] = v
 				}
 				sent[key] = e
+				applied[e.Kind]++
 			}
+		}
+	}
+	for _, kind := range []string{domain.EntryMint, domain.EntryTrade, domain.EntryHold, domain.EntryRelease} {
+		if applied[kind] < 3 {
+			t.Fatalf("generator applied only %v", applied)
 		}
 	}
 	for k, want := range model {
@@ -206,6 +230,7 @@ func concurrent(t *testing.T, h Harness) {
 	players := []domain.AccountID{asha, ravi, domain.PlayerAccount("kaveri", "meera"), domain.PlayerAccount("kaveri", "dev")}
 	for i, p := range players {
 		mustPost(t, l, mustTransfer(fmt.Sprintf("seed%d", i), domain.EntryMint, domain.Mint, p, domain.Coin, 1000))
+		mustPost(t, l, mustTransfer(fmt.Sprintf("seedr%d", i), domain.EntryMint, domain.Mint, p, domain.Rice, 50))
 	}
 	var wg sync.WaitGroup
 	for w := 0; w < 8; w++ {
@@ -221,8 +246,7 @@ func concurrent(t *testing.T, h Harness) {
 				// Keys collide across workers on purpose; the payload is a
 				// function of the key so collisions are honest retries.
 				k := r.IntN(120)
-				e := mustTransfer(fmt.Sprintf("c%d", k), domain.EntryTrade,
-					players[k%4], players[(k+1)%4], domain.Coin, int64(k%7+1))
+				e := fill(fmt.Sprintf("c%d", k), players[k%4], players[(k+1)%4], int64(k%3+1), int64(k%7+1))
 				_, err := l.Post(ctx, e)
 				if err != nil && !errors.Is(err, domain.ErrInsufficientFunds) {
 					t.Errorf("worker %d: %v", w, err)
@@ -232,19 +256,21 @@ func concurrent(t *testing.T, h Harness) {
 		}(w)
 	}
 	wg.Wait()
-	var total int64
-	for _, p := range players {
-		b, err := l.Balance(ctx, p, domain.Coin)
-		if err != nil {
-			t.Fatal(err)
+	for asset, want := range map[domain.Asset]int64{domain.Coin: 4000, domain.Rice: 200} {
+		var total int64
+		for _, p := range players {
+			b, err := l.Balance(ctx, p, asset)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b < 0 {
+				t.Fatalf("%s %s negative: %d", p, asset, b)
+			}
+			total += b
 		}
-		if b < 0 {
-			t.Fatalf("%s negative: %d", p, b)
+		if total != want {
+			t.Fatalf("%s not conserved: %d", asset, total)
 		}
-		total += b
-	}
-	if total != 4000 {
-		t.Fatalf("coins not conserved: %d", total)
 	}
 	if err := l.Reconcile(ctx); err != nil {
 		t.Fatal(err)
