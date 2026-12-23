@@ -17,7 +17,18 @@ type command struct {
 func randomCommands(r *rand.Rand, n int) []command {
 	players := []string{"asha", "ravi", "meera", "dev", "lina"}
 	var cmds []command
+	var placed []PlaceOrder
 	for i := 0; i < n; i++ {
+		if len(placed) > 0 && r.IntN(10) == 0 {
+			prev := placed[r.IntN(len(placed))]
+			if r.IntN(2) == 0 { // exact resubmit: replay
+				cmds = append(cmds, command{place: &prev})
+			} else { // same coid, different payload: reuse
+				prev.Qty++
+				cmds = append(cmds, command{place: &prev})
+			}
+			continue
+		}
 		p := players[r.IntN(len(players))]
 		coid := fmt.Sprintf("c%d", r.IntN(n)) // collisions give replays
 		side := Side(1 + r.IntN(2))
@@ -36,6 +47,9 @@ func randomCommands(r *rand.Rand, n int) []command {
 				Type: Limit, Price: -1, Qty: 1}}) // rejected
 		default:
 			cmds = append(cmds, command{cancel: &CancelOrder{Player: p, OrderID: uint64(1 + r.IntN(i+1))}})
+		}
+		if c := cmds[len(cmds)-1]; c.place != nil {
+			placed = append(placed, *c.place)
 		}
 	}
 	return cmds
@@ -62,7 +76,7 @@ func run(e engine, cmds []command) []Event {
 // find the best maker. It shares no matching code with Book.
 type refBook struct {
 	orders   []*resting // arrival order
-	accepted map[clientKey]Event
+	accepted map[clientKey]acceptedOrder
 	next     uint64
 	seq      uint64
 }
@@ -97,22 +111,25 @@ func (b *refBook) best(taker *resting, typ OrderType) int {
 
 func (b *refBook) Place(c PlaceOrder) []Event {
 	if b.accepted == nil {
-		b.accepted = map[clientKey]Event{}
+		b.accepted = map[clientKey]acceptedOrder{}
 	}
 	if prev, ok := b.accepted[clientKey{c.Player, c.ClientOrderID}]; ok {
-		prev.Replayed = true
-		return []Event{prev}
+		if prev.cmd != c {
+			return []Event{c.rejection(RejectReuse)}
+		}
+		e := prev.event
+		e.Replayed = true
+		return []Event{e}
 	}
 	var out []Event
-	if err := c.Validate(); err != nil {
-		return b.emit(out, Event{Kind: EvRejected, Player: c.Player, ClientOrderID: c.ClientOrderID,
-			Side: c.Side, Type: c.Type, Price: c.Price, Qty: c.Qty, Reason: err.Error()})
+	if code := c.Check(); code != "" {
+		return b.emit(out, c.rejection(code))
 	}
 	b.next++
 	t := &resting{id: b.next, player: c.Player, coid: c.ClientOrderID, side: c.Side, price: c.Price, remaining: c.Qty}
 	out = b.emit(out, Event{Kind: EvAccepted, OrderID: t.id, Player: c.Player, ClientOrderID: c.ClientOrderID,
 		Side: c.Side, Type: c.Type, Price: c.Price, Qty: c.Qty})
-	b.accepted[clientKey{c.Player, c.ClientOrderID}] = out[0]
+	b.accepted[clientKey{c.Player, c.ClientOrderID}] = acceptedOrder{cmd: c, event: out[0]}
 	budget := c.Budget
 	outOfBudget := false
 	for t.remaining > 0 {
@@ -121,6 +138,10 @@ func (b *refBook) Place(c PlaceOrder) []Event {
 			break
 		}
 		m := b.orders[i]
+		if c.Type == Market && c.Side == Buy && budget/m.price == 0 {
+			outOfBudget = true
+			break
+		}
 		if m.player == t.player {
 			out = b.emit(out, Event{Kind: EvCancelled, OrderID: m.id, Player: m.player, ClientOrderID: m.coid,
 				Side: m.side, Type: Limit, Price: m.price, Qty: m.remaining, Reason: ReasonSelfTrade})
@@ -130,10 +151,6 @@ func (b *refBook) Place(c PlaceOrder) []Event {
 		q := min(t.remaining, m.remaining)
 		if c.Type == Market && c.Side == Buy {
 			q = min(q, budget/m.price)
-			if q == 0 {
-				outOfBudget = true
-				break
-			}
 			budget -= q * m.price
 		}
 		out = b.emit(out, Event{Kind: EvTrade, OrderID: t.id, Player: t.player, ClientOrderID: t.coid,
@@ -177,7 +194,7 @@ func (b *refBook) Cancel(c CancelOrder) []Event {
 func TestBookMatchesReference(t *testing.T) {
 	for seed := uint64(0); seed < 40; seed++ {
 		cmds := randomCommands(rand.New(rand.NewPCG(seed, 1)), 600)
-		got := run(NewBook("kaveri", Rice), cmds)
+		got := run(mustBook(), cmds)
 		want := run(&refBook{}, cmds)
 		if len(got) != len(want) {
 			t.Fatalf("seed %d: %d events, reference %d", seed, len(got), len(want))
@@ -195,7 +212,7 @@ func TestBookMatchesReference(t *testing.T) {
 // quantity is accounted for.
 func TestBookInvariants(t *testing.T) {
 	cmds := randomCommands(rand.New(rand.NewPCG(9, 9)), 3000)
-	b := NewBook("kaveri", Rice)
+	b := mustBook()
 	accepted := map[uint64]int64{}
 	used := map[uint64]int64{} // filled + cancelled + resting
 	trades := 0
@@ -242,10 +259,85 @@ func TestBookInvariants(t *testing.T) {
 	}
 }
 
+// TestSpecProperties checks matching rules directly from the event stream,
+// without a reference engine: market buys stay within budget, trades happen
+// at the maker's resting price and within the taker's limit, makers at a
+// price are consumed oldest first, nobody trades with themselves, and
+// sequence numbers strictly increase.
+func TestSpecProperties(t *testing.T) {
+	type rest struct {
+		player    string
+		side      Side
+		price     int64
+		remaining int64
+	}
+	stats := map[string]int{}
+	for seed := uint64(0); seed < 20; seed++ {
+		cmds := randomCommands(rand.New(rand.NewPCG(seed, 77)), 800)
+		b := mustBook()
+		resting := map[uint64]*rest{}
+		var lastSeq uint64
+		for ci, c := range cmds {
+			evs := run(b, []command{c})
+			var spent int64
+			for _, e := range evs {
+				if e.Replayed {
+					stats["replay"]++
+					continue
+				}
+				if e.Seq == 0 {
+					if e.Reason != RejectReuse {
+						t.Fatalf("seed %d cmd %d: unsequenced %v", seed, ci, e)
+					}
+					stats["reuse"]++
+					continue
+				}
+				if e.Seq <= lastSeq {
+					t.Fatalf("seed %d cmd %d: seq %d after %d", seed, ci, e.Seq, lastSeq)
+				}
+				lastSeq = e.Seq
+				switch e.Kind {
+				case EvRested:
+					resting[e.OrderID] = &rest{e.Player, e.Side, e.Price, e.Qty}
+				case EvCancelled:
+					delete(resting, e.OrderID)
+				case EvTrade:
+					stats["trade"]++
+					m := resting[e.MakerOrderID]
+					if m == nil || e.Price != m.price || m.side == e.Side {
+						t.Fatalf("seed %d cmd %d: trade %v not at a resting maker's price", seed, ci, e)
+					}
+					if m.player == e.Player || e.Maker != m.player {
+						t.Fatalf("seed %d cmd %d: self or misattributed trade %v", seed, ci, e)
+					}
+					if p := c.place; p.Type == Limit && ((p.Side == Buy && e.Price > p.Price) || (p.Side == Sell && e.Price < p.Price)) {
+						t.Fatalf("seed %d cmd %d: trade %v outside limit %d", seed, ci, e, p.Price)
+					}
+					for id, o := range resting {
+						if o.side == m.side && o.price == m.price && id < e.MakerOrderID {
+							t.Fatalf("seed %d cmd %d: maker %d filled before older %d", seed, ci, e.MakerOrderID, id)
+						}
+					}
+					spent += e.Price * e.Qty
+					if m.remaining -= e.Qty; m.remaining == 0 {
+						delete(resting, e.MakerOrderID)
+					}
+				}
+			}
+			if p := c.place; p != nil && p.Type == Market && p.Side == Buy && spent > p.Budget {
+				t.Fatalf("seed %d cmd %d: spent %d of budget %d", seed, ci, spent, p.Budget)
+			}
+		}
+	}
+	if stats["trade"] < 1000 || stats["replay"] < 50 || stats["reuse"] < 50 {
+		t.Fatalf("generator too weak: %v", stats)
+	}
+}
+
 // goldenTapeSHA is the hash of the event tape for the shuffled scenario in
 // TestDeterministicReplay. It changes only if matching behaviour or the
 // event encoding changes; update it deliberately when that is intended.
-const goldenTapeSHA = "9dea7d5ca0aba40feaf3dc83238612de7a733f0fd97c6c5d7b070c0290e23886"
+const goldenTapeSHA = "6682b7d7ec2377132642dcb702bba4d8bfde6ba4ca876068d29a00386b309df7"
 
 // TestDeterministicReplay runs one shuffled scenario 100 times on fresh
 // books and requires byte-identical tapes and final books, matching a
@@ -256,7 +348,7 @@ func TestDeterministicReplay(t *testing.T) {
 	r.Shuffle(len(cmds), func(i, j int) { cmds[i], cmds[j] = cmds[j], cmds[i] })
 	var first string
 	for i := 0; i < 100; i++ {
-		b := NewBook("kaveri", Rice)
+		b := mustBook()
 		tp := tape(run(b, cmds)) + fmt.Sprint(b.Snapshot())
 		if i == 0 {
 			first = tp
