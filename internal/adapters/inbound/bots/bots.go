@@ -1,0 +1,167 @@
+// Package bots provides liquidity bots that trade through the same market
+// interface as players: market makers that quote a ladder around a drifting
+// fair price, and takers that cross the spread now and then.
+package bots
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"time"
+
+	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
+)
+
+// Market is what a bot trades against.
+type Market interface {
+	Place(ctx context.Context, good domain.Asset, cmd domain.PlaceOrder) ([]domain.Event, error)
+	Cancel(ctx context.Context, good domain.Asset, cmd domain.CancelOrder) ([]domain.Event, error)
+	Depth(good domain.Asset, n int) (bids, asks []domain.DepthLevel, err error)
+}
+
+// Bot is anything that acts once per tick.
+type Bot interface {
+	Step(ctx context.Context) error
+}
+
+// FairPrices are starting reference prices in cowries per unit.
+var FairPrices = map[domain.Asset]int64{
+	domain.Rice: 1200, domain.Jute: 900, domain.Salt: 600, domain.Fish: 800, domain.Timber: 1500,
+	domain.Pepper: 3000, domain.Iron: 2500, domain.Copper: 2800, domain.Cloth: 2000, domain.Indigo: 3500,
+}
+
+// MarketMaker keeps a ladder of Levels bids and asks around a fair price
+// that random-walks by up to DriftBps basis points per step. Each step it
+// cancels its previous quotes and posts fresh ones.
+type MarketMaker struct {
+	Player   string
+	Good     domain.Asset
+	Levels   int
+	StepBps  int64 // distance between ladder rungs, in basis points of fair
+	DriftBps int64
+	Qty      int64
+	MinPrice int64
+	market   Market
+	rng      *rand.Rand
+	fair     int64
+	resting  []uint64
+	coid     int
+}
+
+// NewMarketMaker returns a maker for good starting at fair.
+func NewMarketMaker(m Market, player string, good domain.Asset, fair int64, seed uint64) *MarketMaker {
+	return &MarketMaker{Player: player, Good: good, Levels: 3, StepBps: 50, DriftBps: 100, Qty: 5,
+		MinPrice: 10, market: m, rng: rand.New(rand.NewPCG(seed, 0x6d6d)), fair: fair}
+}
+
+// Fair returns the current reference price.
+func (b *MarketMaker) Fair() int64 { return b.fair }
+
+func (b *MarketMaker) nextCOID() string {
+	b.coid++
+	return fmt.Sprintf("q%d", b.coid)
+}
+
+// Step requotes the ladder.
+func (b *MarketMaker) Step(ctx context.Context) error {
+	for _, id := range b.resting {
+		if _, err := b.market.Cancel(ctx, b.Good, domain.CancelOrder{Player: b.Player, OrderID: id}); err != nil {
+			return err
+		}
+	}
+	b.resting = b.resting[:0]
+	drift := b.fair * (b.rng.Int64N(2*b.DriftBps+1) - b.DriftBps) / 10_000
+	b.fair = max(b.MinPrice, b.fair+drift)
+	step := max(1, b.fair*b.StepBps/10_000)
+	for i := int64(1); i <= int64(b.Levels); i++ {
+		for _, q := range []struct {
+			side  domain.Side
+			price int64
+		}{{domain.Buy, b.fair - i*step}, {domain.Sell, b.fair + i*step}} {
+			if q.price < 1 {
+				continue
+			}
+			evs, err := b.market.Place(ctx, b.Good, domain.PlaceOrder{Player: b.Player, ClientOrderID: b.nextCOID(),
+				Side: q.side, Type: domain.Limit, Price: q.price, Qty: b.Qty})
+			if errors.Is(err, domain.ErrInsufficientFunds) {
+				continue // out of inventory on this side; quote the other
+			}
+			if err != nil {
+				return err
+			}
+			for _, e := range evs {
+				if e.Kind == domain.EvRested {
+					b.resting = append(b.resting, e.OrderID)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// Taker sends a small market order in a random good with probability
+// Chance per step.
+type Taker struct {
+	Player string
+	Goods  []domain.Asset
+	Chance float64
+	MaxQty int64
+	market Market
+	rng    *rand.Rand
+	coid   int
+}
+
+// NewTaker returns a taker over goods.
+func NewTaker(m Market, player string, goods []domain.Asset, seed uint64) *Taker {
+	return &Taker{Player: player, Goods: goods, Chance: 0.5, MaxQty: 3, market: m,
+		rng: rand.New(rand.NewPCG(seed, 0x7461))}
+}
+
+// Step maybe trades.
+func (b *Taker) Step(ctx context.Context) error {
+	if len(b.Goods) == 0 || b.rng.Float64() >= b.Chance {
+		return nil
+	}
+	good := b.Goods[b.rng.IntN(len(b.Goods))]
+	_, asks, err := b.market.Depth(good, 1)
+	if err != nil {
+		return err
+	}
+	b.coid++
+	cmd := domain.PlaceOrder{Player: b.Player, ClientOrderID: fmt.Sprintf("t%d", b.coid), Type: domain.Market,
+		Qty: 1 + b.rng.Int64N(b.MaxQty)}
+	if b.rng.IntN(2) == 0 {
+		if len(asks) == 0 {
+			return nil
+		}
+		cmd.Side, cmd.Budget = domain.Buy, asks[0].Price*cmd.Qty*2
+	} else {
+		cmd.Side = domain.Sell
+	}
+	_, err = b.market.Place(ctx, good, cmd)
+	if errors.Is(err, domain.ErrInsufficientFunds) {
+		return nil
+	}
+	return err
+}
+
+// Run steps every bot each interval until ctx ends. Bot errors are logged
+// and do not stop the others.
+func Run(ctx context.Context, interval time.Duration, log *slog.Logger, bots ...Bot) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			for _, b := range bots {
+				if err := b.Step(ctx); err != nil && ctx.Err() == nil {
+					log.Warn("bot step failed", "err", err)
+				}
+			}
+		}
+	}
+}
