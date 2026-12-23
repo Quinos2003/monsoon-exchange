@@ -16,6 +16,7 @@ import (
 	"github.com/Quinos2003/monsoon-exchange/internal/core/ports"
 	"github.com/Quinos2003/monsoon-exchange/internal/testkit/exchangecontract"
 	"github.com/Quinos2003/monsoon-exchange/internal/testkit/ledgercontract"
+	"github.com/Quinos2003/monsoon-exchange/internal/testkit/playercontract"
 )
 
 // DatabaseURLEnv names the Postgres URL used by these tests. Start one with
@@ -249,6 +250,26 @@ func TestLockTimeoutIsRetryable(t *testing.T) {
 	}
 }
 
+// TestUniqueViolationOnOtherEntryConstraint adds a second unique constraint
+// to ledger_entries in this test's schema, so a violation of it happens in
+// the same INSERT that ErrDuplicateKey is mapped from. Only the named
+// idempotency constraint may map to ErrDuplicateKey.
+func TestUniqueViolationOnOtherEntryConstraint(t *testing.T) {
+	pool := testPool(t)
+	if _, err := pool.Exec(ctx, `ALTER TABLE ledger_entries ADD CONSTRAINT test_kind_fp_unique UNIQUE (kind, fingerprint)`); err != nil {
+		t.Fatal(err)
+	}
+	s := NewLedgerStore(pool)
+	if err := appendDirect(s, "a", mint("k1", 5)); err != nil {
+		t.Fatal(err)
+	}
+	// Different key, same kind and fingerprint.
+	err := appendDirect(s, "a", mint("k2", 5))
+	if err == nil || errors.Is(err, ports.ErrDuplicateKey) {
+		t.Fatalf("want a non-duplicate-key error, got %v", err)
+	}
+}
+
 func TestExchangeContract(t *testing.T) {
 	exchangecontract.Run(t, func(t *testing.T) exchangecontract.Harness {
 		pool := testPool(t)
@@ -297,4 +318,8 @@ func terminateLeaseHolder(t *testing.T, pool *pgxpool.Pool, port string) {
 	if err != nil || n != 1 {
 		t.Fatalf("terminated %d lease holders, err %v", n, err)
 	}
+}
+
+func TestPlayerStoreContract(t *testing.T) {
+	playercontract.Run(t, func(t *testing.T) ports.PlayerStore { return NewPlayerStore(testPool(t)) })
 }
