@@ -82,7 +82,9 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	}
 	ledger := service.NewLedger(store)
 	goods := domain.Goods()
-	exchange, err := service.NewExchange(Port, ledger, goods)
+	// The event log is in memory for now; books are not recovered on
+	// restart.
+	exchange, err := service.NewExchange(Port, ledger, &memory.EventLog{}, goods)
 	if err != nil {
 		closeFn()
 		return nil, err
