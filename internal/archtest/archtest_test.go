@@ -1,96 +1,179 @@
-// Package archtest enforces the hexagonal boundaries of the codebase.
 package archtest
 
 import (
-	"go/parser"
-	"go/token"
-	"io/fs"
+	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"testing"
 )
 
-const module = "github.com/Quinos2003/monsoon-exchange"
-
-// forbiddenStd lists standard-library packages that are infrastructure and
-// therefore belong in adapters, not in the core.
-var forbiddenStd = []string{
-	"database/sql",
-	"net",
-	"os/exec",
-	"os/signal",
-	"syscall",
-}
-
-// TestCoreImportsNoInfra walks internal/core and fails if any file imports a
-// third-party module, an adapter package, cmd/, or an infra stdlib package.
-func TestCoreImportsNoInfra(t *testing.T) {
-	root := filepath.Join("..", "core")
-	fset := token.NewFileSet()
-	checked := 0
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() || !strings.HasSuffix(path, ".go") {
-			return nil
-		}
-		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
-		if err != nil {
-			return err
-		}
-		checked++
-		for _, imp := range f.Imports {
-			p, _ := strconv.Unquote(imp.Path.Value)
-			if reason := violation(p); reason != "" {
-				t.Errorf("%s imports %q: %s", path, p, reason)
-			}
-		}
-		return nil
-	})
+func TestRepositoryRespectsArchitecture(t *testing.T) {
+	problems, err := Check(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if checked == 0 {
-		t.Fatal("no Go files found under internal/core")
+	for _, p := range problems {
+		t.Error(p)
 	}
 }
 
-func violation(p string) string {
-	if strings.HasPrefix(p, module+"/") {
-		if strings.HasPrefix(p, module+"/internal/core/") {
-			return ""
-		}
-		return "core may only import core packages"
+func TestCoreTransitiveDepsAreClean(t *testing.T) {
+	bad, err := TransitiveCoreDeps(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
 	}
-	first, _, _ := strings.Cut(p, "/")
-	if strings.Contains(first, ".") {
-		return "core may not import third-party modules"
+	for _, p := range bad {
+		t.Errorf("core transitively depends on %s", p)
 	}
-	for _, f := range forbiddenStd {
-		if p == f || strings.HasPrefix(p, f+"/") {
-			return "infra stdlib package belongs in an adapter"
-		}
-	}
-	return ""
 }
 
-func TestViolation(t *testing.T) {
-	cases := map[string]bool{
-		"fmt":                                  false,
-		"errors":                               false,
-		module + "/internal/core/domain":       false,
-		module + "/internal/adapters/outbound": true,
-		module + "/cmd/monsoon":                true,
-		"github.com/jackc/pgx/v5":              true,
-		"database/sql":                         true,
-		"net/http":                             true,
-		"os/exec":                              true,
+func TestImportRule(t *testing.T) {
+	cases := []struct {
+		pkg, imp string
+		test     bool
+		bad      bool
+	}{
+		{coreDomain, "fmt", false, false},
+		{coreDomain, "time", false, false},
+		{coreDomain, corePorts, false, true},
+		{coreDomain, coreService, false, true},
+		{corePorts, coreDomain, false, false},
+		{corePorts, coreService, false, true},
+		{coreService, corePorts, false, false},
+		{coreService, coreRoot, false, true},
+		{coreDomain, coreRoot, false, true},
+		{coreService, outbound + "/memory", false, true},
+		{coreService, cmdRoot + "/monsoon", false, true},
+		{coreService, "github.com/jackc/pgx/v5", false, true},
+		{coreDomain, "database/sql", false, true},
+		{coreDomain, "net/http", false, true},
+		{coreDomain, "os", false, true},
+		{coreDomain, "os/exec", false, true},
+		{coreDomain, "unsafe", false, true},
+		{coreDomain, "crypto/tls", false, true},
+		{coreDomain, "math/rand/v2", false, true},
+		{coreDomain, "math/rand/v2", true, false},
+		{coreService, "crypto/rand", false, true},
+		{inbound + "/ws", outbound + "/memory", false, true},
+		{outbound + "/pg", inbound + "/ws", false, true},
+		{outbound + "/pg", cmdRoot + "/monsoon", false, true},
+		{outbound + "/pg", coreService, false, true},
+		{outbound + "/pg", corePorts, false, false},
+		{outbound + "/pg", coreDomain, false, false},
+		{inbound + "/ws", coreService, false, false},
+		{inbound + "/ws", corePorts, false, false},
+		{coreDomain, "hash/maphash", false, true},
+		{coreDomain, Module + "/internal/archtest", false, true},
+		{Module + "/internal/testkit/x", outbound + "/memory", false, true},
+		{cmdRoot + "/monsoon", outbound + "/memory", false, false},
+		{cmdRoot + "/monsoon", inbound + "/ws", false, false},
 	}
-	for p, want := range cases {
-		if got := violation(p) != ""; got != want {
-			t.Errorf("violation(%q) = %v, want %v", p, got, want)
+	for _, c := range cases {
+		if got := importRule(c.pkg, c.imp, c.test) != ""; got != c.bad {
+			t.Errorf("importRule(%s, %s, test=%v) bad=%v, want %v", c.pkg, c.imp, c.test, got, c.bad)
 		}
+	}
+}
+
+func writeTree(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for rel, src := range files {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestCheckOnSyntheticTree builds a small module tree with known violations
+// and checks Check reports exactly those, and nothing for the clean files.
+func TestCheckOnSyntheticTree(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"internal/core/domain/ok.go":          "package domain\nimport \"math\"\nconst Big = math.MaxInt64\n",
+		"internal/core/domain/aliased.go":     "package domain\nimport db \"database/sql\"\nvar _ db.DB\n",
+		"internal/core/domain/blank.go":       "package domain\nimport _ \"github.com/lib/pq\"\n",
+		"internal/core/domain/float.go":       "package domain\nvar Price float64\n",
+		"internal/core/domain/literal.go":     "package domain\nvar Rate = 1.5\n",
+		"internal/core/domain/sqrt.go":        "package domain\nimport m \"math\"\nvar _ = m.Sqrt(4)\n",
+		"internal/core/domain/two.go":         "package domain\nimport \"os\"\nvar _ = os.Args\nvar X complex128\n",
+		"internal/core/domain/rand_test.go":   "package domain\nimport _ \"math/rand/v2\"\nvar _ = 0.5\n",
+		"internal/core/domain/net_test.go":    "package domain\nimport _ \"net/http\"\n",
+		"internal/core/ports/arch.go":         "package ports\nimport _ \"" + Module + "/internal/archtest\"\n",
+		"internal/core/service/clock.go":      "package service\nimport t \"time\"\nvar _ = t.Now()\nvar _ t.Duration\n",
+		"internal/core/service/dot.go":        "package service\nimport . \"time\"\nvar _ Duration\n",
+		"internal/core/service/ctx.go":        "package service\nimport \"context\"\nvar _, _ = context.WithTimeout(nil, 0)\n",
+		"internal/core/service/float.go":      "package service\nimport \"strconv\"\nvar _, _ = strconv.ParseFloat(\"1\", 64)\n",
+		"internal/core/engine/engine.go":      "package engine\n",
+		"internal/adapters/inbound/ws/ws.go":  "package ws\nimport _ \"" + outbound + "/memory\"\n",
+		"internal/adapters/outbound/pg/pg.go": "package pg\nimport \"time\"\nvar _ = time.Now()\nvar f float64 = 1.5\nvar _ = f\n",
+		"node_modules/x/x.go":                 "package x\nimport _ \"net\"\n",
+		"client/src/x.go":                     "package x\nimport _ \"net\"\n",
+	})
+
+	problems, err := Check(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{
+		"aliased.go: imports \"database/sql\"":    1,
+		"blank.go: imports \"github.com/lib/pq\"": 1,
+		"float.go: uses float64":                  1,
+		"literal.go: has literal 1.5":             1,
+		"sqrt.go: uses m.Sqrt":                    1,
+		"two.go: ":                                2,
+		"net_test.go: imports \"net/http\"":       1,
+		"arch.go: imports":                        1,
+		"clock.go: uses t.Now":                    1,
+		"dot.go: dot-imports":                     1,
+		"ctx.go: uses context.WithTimeout":        1,
+		"float.go: uses strconv.ParseFloat":       1,
+		"engine.go: package":                      1,
+		"ws.go: imports":                          1,
+	}
+	total := 0
+	for w, n := range want {
+		got := 0
+		for _, p := range problems {
+			if strings.Contains(p, w) {
+				got++
+			}
+		}
+		if got != n {
+			t.Errorf("%d problems containing %q, want %d", got, w, n)
+		}
+		total += n
+	}
+	if len(problems) != total {
+		t.Errorf("got %d problems, want %d:\n%s", len(problems), total, strings.Join(problems, "\n"))
+	}
+}
+
+func TestCheckWithoutInternalDir(t *testing.T) {
+	problems, err := Check(t.TempDir())
+	if err != nil || len(problems) != 0 {
+		t.Fatalf("empty tree: %v %v", problems, err)
+	}
+}
+
+// TestTransitiveDepsCatchesNet builds a throwaway module whose core imports a
+// package that pulls in net, and checks the transitive scan reports it.
+func TestTransitiveDepsCatchesNet(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"go.mod":                         "module " + Module + "\n\ngo 1.22\n",
+		"internal/core/service/mail.go":  "package service\nimport _ \"log/syslog\"\n",
+		"internal/core/domain/domain.go": "package domain\n",
+	})
+	bad, err := TransitiveCoreDeps(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(bad, "net") {
+		t.Fatalf("net not reported; got %v", bad)
 	}
 }
