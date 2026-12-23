@@ -11,13 +11,15 @@
 //   - inbound adapters import core domain, ports and service; outbound
 //     adapters import core domain and ports only. Neither imports the other.
 //   - only cmd imports adapters (besides adapters themselves); nothing but
-//     cmd imports cmd.
+//     cmd imports cmd. Every adapter package lives under inbound/ or
+//     outbound/, so no shared third directory can bridge them.
 //
 // Determinism and money rules (non-test core files):
 //   - no randomness packages, hash/maphash, wall-clock or timer calls,
 //     time.Local, time.LoadLocation, context.WithTimeout or WithDeadline.
 //   - no floating point: float/complex types, float literals, strconv float
-//     conversions or float-returning math functions.
+//     conversions, big.Float, and from math only the integer limits.
+//   - domain: no goroutines, select statements or channel types.
 //
 // TransitiveCoreDeps additionally checks the non-test dependency closure of
 // the core with `go list -deps`. Both checks shell out to `go list`, so a Go
@@ -74,11 +76,33 @@ var bannedCalls = map[string]map[string]string{
 		"WithTimeout", "WithDeadline", "WithTimeoutCause", "WithDeadlineCause"),
 	"strconv": setOf("money and quantities are integers",
 		"ParseFloat", "FormatFloat", "AppendFloat", "ParseComplex", "FormatComplex"),
-	"math": setOf("money and quantities are integers",
-		"Sqrt", "Pow", "Pow10", "Floor", "Ceil", "Round", "RoundToEven", "Trunc",
-		"Log", "Log10", "Log1p", "Log2", "Logb", "Exp", "Exp2", "Expm1", "Mod",
-		"Modf", "Float32bits", "Float32frombits", "Float64bits", "Float64frombits",
-		"Abs", "Max", "Min", "Inf", "NaN", "Hypot", "Cbrt"),
+}
+
+// mathIntConsts are the only math selectors core may use.
+var mathIntConsts = setOf("",
+	"MaxInt", "MinInt", "MaxInt8", "MinInt8", "MaxInt16", "MinInt16", "MaxInt32",
+	"MinInt32", "MaxInt64", "MinInt64", "MaxUint", "MaxUint8", "MaxUint16",
+	"MaxUint32", "MaxUint64")
+
+// bannedSelector returns why non-test core code may not use sel from the
+// package at importPath, or "".
+func bannedSelector(importPath, sel string) string {
+	const money = "money and quantities are integers"
+	switch importPath {
+	case "math":
+		if _, ok := mathIntConsts[sel]; !ok {
+			return money + "; only math integer limits are allowed"
+		}
+	case "math/big":
+		if sel == "Float" || sel == "NewFloat" || sel == "ParseFloat" {
+			return money
+		}
+	default:
+		if why, ok := bannedCalls[importPath][sel]; ok {
+			return why
+		}
+	}
+	return ""
 }
 
 var floatTypes = map[string]bool{"float32": true, "float64": true, "complex64": true, "complex128": true}
@@ -91,8 +115,9 @@ func setOf(reason string, names ...string) map[string]string {
 	return m
 }
 
-// skipDirs are never walked.
-var skipDirs = map[string]bool{".git": true, "vendor": true, "node_modules": true, "client": true, "testdata": true}
+// rootSkipDirs are skipped only directly under the module root; testdata and
+// dirs starting with "." or "_" are skipped at any depth, as go build does.
+var rootSkipDirs = map[string]bool{"vendor": true, "node_modules": true, "client": true}
 
 // within reports whether pkg is base or below it.
 func within(pkg, base string) bool {
@@ -196,7 +221,10 @@ func Check(moduleRoot string) ([]string, error) {
 			return err
 		}
 		if d.IsDir() {
-			if p != moduleRoot && (skipDirs[d.Name()] || strings.HasPrefix(d.Name(), ".") || strings.HasPrefix(d.Name(), "_")) {
+			name := d.Name()
+			atRoot := filepath.Dir(p) == filepath.Clean(moduleRoot)
+			if p != moduleRoot && ((atRoot && rootSkipDirs[name]) || name == "testdata" ||
+				strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
 				return fs.SkipDir
 			}
 			return nil
@@ -230,8 +258,8 @@ func checkFile(file, pkg string, f *ast.File) []string {
 	}
 	test := strings.HasSuffix(file, "_test.go")
 	core := within(pkg, coreRoot)
-	// names maps a local import name to the banned-call table of its path.
-	names := map[string]map[string]string{}
+	// names maps a local import name to its import path.
+	names := map[string]string{}
 	for _, imp := range f.Imports {
 		p, _ := strconv.Unquote(imp.Path.Value)
 		if why := importRule(pkg, p, test); why != "" {
@@ -240,13 +268,14 @@ func checkFile(file, pkg string, f *ast.File) []string {
 		if core && imp.Name != nil && imp.Name.Name == "." {
 			add("dot-imports %q: dot imports hide banned calls", p)
 		}
-		if banned, ok := bannedCalls[p]; ok {
-			local := path.Base(p)
-			if imp.Name != nil {
-				local = imp.Name.Name
-			}
-			names[local] = banned
+		local := path.Base(p)
+		if imp.Name != nil {
+			local = imp.Name.Name
 		}
+		names[local] = p
+	}
+	if within(pkg, adapters) && !withinAny(pkg, inbound, outbound) {
+		add("package %s is not under adapters/inbound or adapters/outbound", pkg)
 	}
 	if core && !withinAny(pkg, coreDomain, corePorts, coreService) {
 		add("package %s is not a core layer (domain, ports, service)", pkg)
@@ -258,13 +287,19 @@ func checkFile(file, pkg string, f *ast.File) []string {
 		switch x := n.(type) {
 		case *ast.SelectorExpr:
 			if id, ok := x.X.(*ast.Ident); ok {
-				if why, banned := names[id.Name][x.Sel.Name]; banned {
-					add("uses %s.%s: %s", id.Name, x.Sel.Name, why)
+				if ip, ok := names[id.Name]; ok {
+					if why := bannedSelector(ip, x.Sel.Name); why != "" {
+						add("uses %s.%s: %s", id.Name, x.Sel.Name, why)
+					}
 				}
 			}
 		case *ast.Ident:
 			if floatTypes[x.Name] {
 				add("uses %s: money and quantities are integers", x.Name)
+			}
+		case *ast.GoStmt, *ast.SelectStmt, *ast.ChanType:
+			if within(pkg, coreDomain) {
+				add("uses goroutines or channels: the domain is single-threaded and deterministic")
 			}
 		case *ast.BasicLit:
 			if x.Kind == token.FLOAT || x.Kind == token.IMAG {
