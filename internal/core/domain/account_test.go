@@ -20,6 +20,7 @@ func TestAccountValidate(t *testing.T) {
 	invalid := []AccountID{
 		"", "player", "player:kaveri", "player:kaveri:asha:x", "system:a:b",
 		"bank:kaveri:asha", "player:Kaveri:asha", "player:kaveri:", "player::asha",
+		"player:kaveri:system", "hold:kaveri:system",
 	}
 	for _, id := range invalid {
 		if err := id.Validate(); !errors.Is(err, ErrInvalidAccount) {

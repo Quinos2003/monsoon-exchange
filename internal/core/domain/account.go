@@ -43,6 +43,10 @@ func SystemAccount(name string) AccountID {
 // Mint is the system account goods and coins are created from.
 var Mint = SystemAccount("mint")
 
+// ReservedPlayer may not be used as a player name, so ids logged without
+// their kind prefix cannot be mistaken for system accounts.
+const ReservedPlayer = "system"
+
 // Account is a parsed AccountID.
 type Account struct {
 	Kind  AccountKind
@@ -71,6 +75,9 @@ func ParseAccount(id AccountID) (Account, error) {
 	}
 	if want == 2 {
 		return Account{Kind: KindSystem, Owner: parts[1]}, nil
+	}
+	if parts[2] == ReservedPlayer {
+		return Account{}, fmt.Errorf("%w: player name %q is reserved", ErrInvalidAccount, ReservedPlayer)
 	}
 	return Account{Kind: AccountKind(parts[0]), Port: parts[1], Owner: parts[2]}, nil
 }
