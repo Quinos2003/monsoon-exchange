@@ -73,4 +73,6 @@ type Ledger interface {
 	Post(ctx context.Context, actor string, e domain.JournalEntry) (domain.Receipt, error)
 	Balance(ctx context.Context, account domain.AccountID, asset domain.Asset) (int64, error)
 	AccountBalances(ctx context.Context, account domain.AccountID) (map[domain.Asset]int64, error)
+	// Holds lists every non-zero hold-account balance at port.
+	Holds(ctx context.Context, port string) (map[domain.BalanceKey]int64, error)
 }
