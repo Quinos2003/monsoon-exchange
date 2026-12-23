@@ -2,19 +2,37 @@ package domain
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"testing"
 )
 
 var (
-	asha = PlayerAccount("kaveri", "asha")
-	ravi = PlayerAccount("kaveri", "ravi")
+	asha     = PlayerAccount("kaveri", "asha")
+	ravi     = PlayerAccount("kaveri", "ravi")
+	meera    = PlayerAccount("kaveri", "meera")
+	ashaHold = HoldAccount("kaveri", "asha")
+	raviHold = HoldAccount("kaveri", "ravi")
+	ashaSalt = PlayerAccount("saltmere", "asha")
+	sink     = SystemAccount("sink")
 )
 
+func tr(t testing.TB, key, kind string, from, to AccountID, asset Asset, amount int64) JournalEntry {
+	t.Helper()
+	e, err := Transfer(key, kind, from, to, asset, amount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func entry(kind string, ps ...Posting) JournalEntry {
+	return JournalEntry{IdempotencyKey: "k", Kind: kind, Postings: ps}
+}
+
 func TestEntryValidate(t *testing.T) {
-	ok := Transfer("k1", EntryMint, Mint, asha, Coin, 500)
-	if err := ok.Validate(); err != nil {
+	if err := tr(t, "k1", EntryMint, Mint, asha, Coin, 500).Validate(); err != nil {
 		t.Fatalf("valid entry rejected: %v", err)
 	}
 	cases := []struct {
@@ -22,15 +40,17 @@ func TestEntryValidate(t *testing.T) {
 		e    JournalEntry
 		want error
 	}{
-		{"no key", Transfer("", EntryMint, Mint, asha, Coin, 1), ErrInvalidEntry},
-		{"no kind", Transfer("k", "", Mint, asha, Coin, 1), ErrInvalidEntry},
-		{"zero amount", Transfer("k", EntryMint, Mint, asha, Coin, 0), ErrInvalidEntry},
-		{"one posting", JournalEntry{IdempotencyKey: "k", Kind: "x", Postings: []Posting{{asha, Coin, 1}}}, ErrInvalidEntry},
-		{"unknown asset", Transfer("k", EntryMint, Mint, asha, "GOLD", 1), ErrUnknownAsset},
-		{"bad account", Transfer("k", EntryMint, Mint, "bank:x", Coin, 1), ErrInvalidAccount},
-		{"unbalanced", JournalEntry{IdempotencyKey: "k", Kind: "x", Postings: []Posting{{asha, Coin, 5}, {ravi, Coin, -4}}}, ErrUnbalancedEntry},
-		{"cross-asset", JournalEntry{IdempotencyKey: "k", Kind: "x", Postings: []Posting{{asha, Coin, 5}, {ravi, Rice, -5}}}, ErrUnbalancedEntry},
-		{"overflow", JournalEntry{IdempotencyKey: "k", Kind: "x", Postings: []Posting{{asha, Coin, math.MaxInt64}, {ravi, Coin, math.MaxInt64}, {Mint, Coin, -1}}}, ErrInvalidEntry},
+		{"no key", JournalEntry{Kind: EntryMint, Postings: tr(t, "k", EntryMint, Mint, asha, Coin, 1).Postings}, ErrInvalidEntry},
+		{"unknown kind", entry("gift", Posting{asha, Coin, -1}, Posting{ravi, Coin, 1}), ErrInvalidEntry},
+		{"zero amount", entry(EntryTrade, Posting{asha, Coin, 0}, Posting{ravi, Coin, 0}), ErrInvalidEntry},
+		{"min int64", entry(EntryMint, Posting{Mint, Coin, math.MinInt64}, Posting{asha, Coin, math.MaxInt64}, Posting{ravi, Coin, 1}), ErrInvalidEntry},
+		{"one posting", entry(EntryTrade, Posting{asha, Coin, 1}), ErrInvalidEntry},
+		{"unknown asset", entry(EntryMint, Posting{Mint, "GOLD", -1}, Posting{asha, "GOLD", 1}), ErrUnknownAsset},
+		{"bad account", entry(EntryMint, Posting{Mint, Coin, -1}, Posting{"bank:x", Coin, 1}), ErrInvalidAccount},
+		{"unbalanced", entry(EntryTrade, Posting{asha, Coin, 5}, Posting{ravi, Coin, -4}), ErrUnbalancedEntry},
+		{"cross-asset", entry(EntryTrade, Posting{asha, Coin, 5}, Posting{ravi, Rice, -5}), ErrUnbalancedEntry},
+		{"self transfer", entry(EntryTrade, Posting{asha, Coin, -1000}, Posting{asha, Coin, 1000}), ErrInvalidEntry},
+		{"repeated key", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{asha, Coin, -5}, Posting{ravi, Coin, 10}), ErrInvalidEntry},
 	}
 	for _, c := range cases {
 		if err := c.e.Validate(); !errors.Is(err, c.want) {
@@ -39,21 +59,134 @@ func TestEntryValidate(t *testing.T) {
 	}
 }
 
+func TestKindRules(t *testing.T) {
+	cases := []struct {
+		name string
+		e    JournalEntry
+		ok   bool
+	}{
+		{"mint to player", entry(EntryMint, Posting{Mint, Rice, -5}, Posting{asha, Rice, 5}), true},
+		{"mint to hold", entry(EntryMint, Posting{Mint, Rice, -5}, Posting{ashaHold, Rice, 5}), false},
+		{"mint from player", entry(EntryMint, Posting{ravi, Rice, -5}, Posting{asha, Rice, 5}), false},
+		{"mint to system", entry(EntryMint, Posting{Mint, Rice, -5}, Posting{sink, Rice, 5}), false},
+		{"trade players", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{ravi, Coin, 5}), true},
+		{"trade from hold", entry(EntryTrade, Posting{ashaHold, Coin, -5}, Posting{ravi, Coin, 5}, Posting{raviHold, Rice, -1}, Posting{asha, Rice, 1}), true},
+		{"trade creates money", entry(EntryTrade, Posting{Mint, Coin, -5}, Posting{asha, Coin, 5}), false},
+		{"trade into hold", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{raviHold, Coin, 5}), false},
+		{"trade across ports", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{ashaSalt, Coin, 5}), false},
+		{"hold own", entry(EntryHold, Posting{asha, Coin, -5}, Posting{ashaHold, Coin, 5}), true},
+		{"hold other player", entry(EntryHold, Posting{asha, Coin, -5}, Posting{raviHold, Coin, 5}), false},
+		{"hold reversed", entry(EntryHold, Posting{ashaHold, Coin, -5}, Posting{asha, Coin, 5}), false},
+		{"release own", entry(EntryRelease, Posting{ashaHold, Coin, -5}, Posting{asha, Coin, 5}), true},
+		{"release to other", entry(EntryRelease, Posting{ashaHold, Coin, -5}, Posting{ravi, Coin, 5}), false},
+		{"release across ports", entry(EntryRelease, Posting{ashaHold, Coin, -5}, Posting{ashaSalt, Coin, 5}), false},
+	}
+	for _, c := range cases {
+		err := c.e.Validate()
+		if c.ok && err != nil {
+			t.Errorf("%s: unexpected %v", c.name, err)
+		}
+		if !c.ok && !errors.Is(err, ErrInvalidEntry) {
+			t.Errorf("%s: want ErrInvalidEntry, got %v", c.name, err)
+		}
+	}
+}
+
+func TestTransferRequiresPositiveAmount(t *testing.T) {
+	for _, amt := range []int64{0, -1, math.MinInt64} {
+		if _, err := Transfer("k", EntryTrade, asha, ravi, Coin, amt); !errors.Is(err, ErrInvalidEntry) {
+			t.Errorf("amount %d: want ErrInvalidEntry, got %v", amt, err)
+		}
+	}
+}
+
+// TestFingerprintNoKindInjection is the regression for a kind string that
+// smuggles posting text into the old newline-joined encoding.
+func TestFingerprintNoKindInjection(t *testing.T) {
+	a, b := PlayerAccount("p", "a"), PlayerAccount("p", "b")
+	c, d := PlayerAccount("p", "c"), PlayerAccount("p", "d")
+	e1 := entry("x", Posting{a, Coin, 1}, Posting{b, Coin, -1}, Posting{c, Coin, 2}, Posting{d, Coin, -2})
+	e2 := entry("x\nplayer:p:a|COIN|1\nplayer:p:b|COIN|-1", Posting{c, Coin, 2}, Posting{d, Coin, -2})
+	if e1.Fingerprint() == e2.Fingerprint() {
+		t.Fatal("distinct payloads share a fingerprint")
+	}
+	if e2.Validate() == nil {
+		t.Fatal("free-text kind accepted")
+	}
+}
+
 func TestFingerprintIgnoresPostingOrder(t *testing.T) {
-	a := Transfer("k", EntryTrade, asha, ravi, Coin, 7)
+	a := tr(t, "k", EntryTrade, asha, ravi, Coin, 7)
 	b := a
 	b.Postings = []Posting{a.Postings[1], a.Postings[0]}
 	if a.Fingerprint() != b.Fingerprint() {
 		t.Fatal("fingerprint depends on posting order")
 	}
-	c := Transfer("k", EntryTrade, asha, ravi, Coin, 8)
-	if a.Fingerprint() == c.Fingerprint() {
+	if a.Fingerprint() == tr(t, "k", EntryTrade, asha, ravi, Coin, 8).Fingerprint() {
 		t.Fatal("different amounts share a fingerprint")
+	}
+	if a.Fingerprint() != tr(t, "other-key", EntryTrade, asha, ravi, Coin, 7).Fingerprint() {
+		t.Fatal("idempotency key leaked into fingerprint")
 	}
 }
 
+func TestReplay(t *testing.T) {
+	e := tr(t, "k", EntryTrade, asha, ravi, Coin, 7)
+	if ok, err := e.Replay(e.Fingerprint()); !ok || err != nil {
+		t.Fatalf("same payload: %v %v", ok, err)
+	}
+	other := tr(t, "k", EntryTrade, asha, ravi, Coin, 8)
+	if ok, err := e.Replay(other.Fingerprint()); ok || !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("different payload: %v %v", ok, err)
+	}
+}
+
+func FuzzFingerprint(f *testing.F) {
+	f.Add("x", "player:p:a", int64(1), "x\nplayer:p:a|COIN|1", "player:p:c", int64(2))
+	f.Add("trade", "a", int64(-1), "trade", "a", int64(-1))
+	f.Fuzz(func(t *testing.T, k1, a1 string, n1 int64, k2, a2 string, n2 int64) {
+		e1 := entry(k1, Posting{AccountID(a1), Coin, n1}, Posting{Mint, Coin, -n1})
+		e2 := entry(k2, Posting{AccountID(a2), Coin, n2}, Posting{Mint, Coin, -n2})
+		if e1.Fingerprint() != e2.Fingerprint() {
+			return
+		}
+		if k1 != k2 || fmt.Sprint(e1.sorted()) != fmt.Sprint(e2.sorted()) {
+			t.Fatalf("collision: %+v vs %+v", e1, e2)
+		}
+	})
+}
+
+// TestOverflowIsOrderIndependent is the regression for running-sum overflow:
+// every ordering of the same postings must get the same verdict.
+func TestOverflowIsOrderIndependent(t *testing.T) {
+	ps := []Posting{{asha, Coin, math.MaxInt64}, {ravi, Coin, 1}, {meera, Coin, -1}, {Mint, Coin, -math.MaxInt64}}
+	for _, perm := range permutations(len(ps)) {
+		e := entry(EntryMint)
+		for _, i := range perm {
+			e.Postings = append(e.Postings, ps[i])
+		}
+		if err := e.Validate(); !errors.Is(err, ErrInvalidEntry) {
+			t.Fatalf("order %v: want ErrInvalidEntry, got %v", perm, err)
+		}
+	}
+}
+
+func permutations(n int) [][]int {
+	if n == 1 {
+		return [][]int{{0}}
+	}
+	var out [][]int
+	for _, p := range permutations(n - 1) {
+		for i := 0; i <= len(p); i++ {
+			q := append(append(append([]int{}, p[:i]...), n-1), p[i:]...)
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
 func TestApplyRejectsOverdraft(t *testing.T) {
-	e := Transfer("k", EntryTrade, asha, ravi, Coin, 10)
+	e := tr(t, "k", EntryTrade, asha, ravi, Coin, 10)
 	cur := map[BalanceKey]int64{{asha, Coin}: 9}
 	if _, err := e.Apply(cur); !errors.Is(err, ErrInsufficientFunds) {
 		t.Fatalf("want ErrInsufficientFunds, got %v", err)
@@ -71,30 +204,133 @@ func TestApplyRejectsOverdraft(t *testing.T) {
 	}
 }
 
+func TestApplyRejectsHoldOverdraft(t *testing.T) {
+	e := tr(t, "k", EntryRelease, ashaHold, asha, Rice, 4)
+	if _, err := e.Apply(map[BalanceKey]int64{{ashaHold, Rice}: 3}); !errors.Is(err, ErrInsufficientFunds) {
+		t.Fatalf("want ErrInsufficientFunds, got %v", err)
+	}
+}
+
+func TestApplyValidatesFirst(t *testing.T) {
+	e := entry(EntryMint, Posting{"system:foo:bar", Coin, -5}, Posting{asha, Coin, 5})
+	if _, err := e.Apply(nil); !errors.Is(err, ErrInvalidAccount) {
+		t.Fatalf("want ErrInvalidAccount, got %v", err)
+	}
+}
+
 func TestApplyAllowsSystemNegative(t *testing.T) {
-	if _, err := Transfer("k", EntryMint, Mint, asha, Rice, 3).Apply(nil); err != nil {
+	if _, err := tr(t, "k", EntryMint, Mint, asha, Rice, 3).Apply(nil); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// TestApplyPreservesConservation applies random valid entries and checks that
-// every asset still sums to zero across all balances and nothing illegal goes
-// negative.
+func TestApplyOverflowCorners(t *testing.T) {
+	e := tr(t, "k", EntryMint, Mint, asha, Coin, math.MaxInt64)
+	if _, err := e.Apply(map[BalanceKey]int64{{asha, Coin}: 1}); !errors.Is(err, ErrInvalidEntry) {
+		t.Fatalf("credit overflow: got %v", err)
+	}
+	if _, err := e.Apply(map[BalanceKey]int64{{Mint, Coin}: -2}); !errors.Is(err, ErrInvalidEntry) {
+		t.Fatalf("debit overflow: got %v", err)
+	}
+}
+
+// randomEntry builds a multi-posting entry over a small account set. It may
+// repeat keys, be unbalanced or break kind rules; tests use it to check that
+// verdicts and results do not depend on posting order.
+func randomEntry(r *rand.Rand) JournalEntry {
+	accounts := []AccountID{Mint, asha, ravi, meera, ashaHold, raviHold}
+	assets := []Asset{Coin, Rice}
+	kinds := []string{EntryMint, EntryTrade, EntryHold, EntryRelease}
+	e := entry(kinds[r.IntN(len(kinds))])
+	n := 2 + r.IntN(4)
+	var net int64
+	asset := assets[r.IntN(2)]
+	for i := 0; i < n-1; i++ {
+		amt := r.Int64N(2001) - 1000
+		switch r.IntN(20) {
+		case 0:
+			amt = math.MaxInt64
+		case 1:
+			amt = -math.MaxInt64
+		}
+		e.Postings = append(e.Postings, Posting{accounts[r.IntN(len(accounts))], asset, amt})
+		net -= amt
+	}
+	if r.IntN(10) == 0 {
+		net++ // sometimes unbalanced
+	}
+	e.Postings = append(e.Postings, Posting{accounts[r.IntN(len(accounts))], asset, net})
+	return e
+}
+
+func TestShuffleInvariance(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 5))
+	valid := 0
+	for i := 0; i < 20000; i++ {
+		e := randomEntry(r)
+		cur := map[BalanceKey]int64{}
+		for _, p := range e.Postings {
+			cur[BalanceKey{p.Account, p.Asset}] = r.Int64N(1500)
+		}
+		vErr := e.Validate()
+		next, aErr := e.Apply(cur)
+		fp := e.Fingerprint()
+		if vErr == nil {
+			valid++
+		}
+		for s := 0; s < 4; s++ {
+			sh := e
+			sh.Postings = append([]Posting(nil), e.Postings...)
+			r.Shuffle(len(sh.Postings), func(i, j int) { sh.Postings[i], sh.Postings[j] = sh.Postings[j], sh.Postings[i] })
+			if fmt.Sprint(sh.Validate()) != fmt.Sprint(vErr) {
+				t.Fatalf("Validate differs under shuffle: %v vs %v for %+v", sh.Validate(), vErr, e)
+			}
+			sNext, sErr := sh.Apply(cur)
+			if fmt.Sprint(sErr) != fmt.Sprint(aErr) || fmt.Sprint(sNext) != fmt.Sprint(next) {
+				t.Fatalf("Apply differs under shuffle for %+v", e)
+			}
+			if sh.Fingerprint() != fp {
+				t.Fatalf("Fingerprint differs under shuffle for %+v", e)
+			}
+		}
+		for k, v := range next {
+			if v < 0 && !k.Account.MayGoNegative() {
+				t.Fatalf("Apply produced %d on %s", v, k.Account)
+			}
+		}
+	}
+	if valid < 200 {
+		t.Fatalf("only %d valid entries generated", valid)
+	}
+}
+
+// TestApplyPreservesConservation applies random valid transfers and checks
+// that every asset still sums to zero and nothing illegal goes negative.
 func TestApplyPreservesConservation(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
-	accounts := []AccountID{Mint, asha, ravi, HoldAccount("kaveri", "asha"), PlayerAccount("kaveri", "meera")}
+	players := []AccountID{asha, ravi, meera}
 	assets := []Asset{Coin, Rice, Salt}
 	bal := map[BalanceKey]int64{}
 	applied := 0
 	for i := 0; i < 5000; i++ {
-		from := accounts[r.IntN(len(accounts))]
-		to := accounts[r.IntN(len(accounts))]
-		if from == to {
-			continue
-		}
-		e := Transfer("k", EntryTrade, from, to, assets[r.IntN(len(assets))], r.Int64N(1000)+1)
-		if err := e.Validate(); err != nil {
-			t.Fatal(err)
+		asset := assets[r.IntN(len(assets))]
+		amt := r.Int64N(1000) + 1
+		var e JournalEntry
+		switch r.IntN(4) {
+		case 0:
+			e = tr(t, "k", EntryMint, Mint, players[r.IntN(3)], asset, amt)
+		case 1:
+			from, to := players[r.IntN(3)], players[r.IntN(3)]
+			if from == to {
+				continue
+			}
+			e = tr(t, "k", EntryTrade, from, to, asset, amt)
+		case 2:
+			p := players[r.IntN(3)]
+			e = tr(t, "k", EntryHold, p, HoldAccount(p.Port(), p.Owner()), asset, amt)
+		case 3:
+			p := players[r.IntN(3)]
+			e = tr(t, "k", EntryRelease, HoldAccount(p.Port(), p.Owner()), p, asset, amt)
 		}
 		next, err := e.Apply(bal)
 		if errors.Is(err, ErrInsufficientFunds) {

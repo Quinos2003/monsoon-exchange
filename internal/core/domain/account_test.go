@@ -36,3 +36,18 @@ func TestMayGoNegative(t *testing.T) {
 		t.Fatal("system accounts may go negative")
 	}
 }
+
+func TestAccountParts(t *testing.T) {
+	h := HoldAccount("kaveri", "asha")
+	if h.Kind() != KindHold || h.Port() != "kaveri" || h.Owner() != "asha" {
+		t.Fatalf("bad parts for %s", h)
+	}
+	if Mint.Port() != "" || Mint.Owner() != "" {
+		t.Fatal("system account has no port or owner")
+	}
+	// Malformed ids have no kind, so they can never qualify to go negative.
+	bad := AccountID("system:foo:bar")
+	if bad.Kind() != "" || bad.MayGoNegative() {
+		t.Fatalf("malformed %s classified as %q", bad, bad.Kind())
+	}
+}
