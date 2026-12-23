@@ -43,36 +43,15 @@ func SystemAccount(name string) AccountID {
 // Mint is the system account goods and coins are created from.
 var Mint = SystemAccount("mint")
 
-// Kind returns the account's kind, or "" if the id is malformed.
-func (id AccountID) Kind() AccountKind {
-	if id.Validate() != nil {
-		return ""
-	}
-	k, _, _ := strings.Cut(string(id), ":")
-	return AccountKind(k)
+// Account is a parsed AccountID.
+type Account struct {
+	Kind  AccountKind
+	Port  string // "" for system accounts
+	Owner string // player name, or the system account's name
 }
 
-// Port returns the port of a player or hold account, or "" otherwise.
-func (id AccountID) Port() string {
-	if k := id.Kind(); k != KindPlayer && k != KindHold {
-		return ""
-	}
-	return strings.Split(string(id), ":")[1]
-}
-
-// Owner returns the player of a player or hold account, or "" otherwise.
-func (id AccountID) Owner() string {
-	if k := id.Kind(); k != KindPlayer && k != KindHold {
-		return ""
-	}
-	return strings.Split(string(id), ":")[2]
-}
-
-// MayGoNegative reports whether the account is allowed a negative balance.
-func (id AccountID) MayGoNegative() bool { return id.Kind() == KindSystem }
-
-// Validate checks the account id format.
-func (id AccountID) Validate() error {
+// ParseAccount validates id and splits it into its parts.
+func ParseAccount(id AccountID) (Account, error) {
 	parts := strings.Split(string(id), ":")
 	want := 3
 	switch AccountKind(parts[0]) {
@@ -80,17 +59,56 @@ func (id AccountID) Validate() error {
 	case KindSystem:
 		want = 2
 	default:
-		return fmt.Errorf("%w: %q has unknown kind", ErrInvalidAccount, string(id))
+		return Account{}, fmt.Errorf("%w: %q has unknown kind", ErrInvalidAccount, string(id))
 	}
 	if len(parts) != want {
-		return fmt.Errorf("%w: %q is malformed", ErrInvalidAccount, string(id))
+		return Account{}, fmt.Errorf("%w: %q is malformed", ErrInvalidAccount, string(id))
 	}
 	for _, p := range parts[1:] {
 		if !validName(p) {
-			return fmt.Errorf("%w: %q has an invalid segment %q", ErrInvalidAccount, string(id), p)
+			return Account{}, fmt.Errorf("%w: %q has an invalid segment %q", ErrInvalidAccount, string(id), p)
 		}
 	}
-	return nil
+	if want == 2 {
+		return Account{Kind: KindSystem, Owner: parts[1]}, nil
+	}
+	return Account{Kind: AccountKind(parts[0]), Port: parts[1], Owner: parts[2]}, nil
+}
+
+// MayGoNegative reports whether the account is allowed a negative balance.
+func (a Account) MayGoNegative() bool { return a.Kind == KindSystem }
+
+// Validate checks the account id format.
+func (id AccountID) Validate() error {
+	_, err := ParseAccount(id)
+	return err
+}
+
+// Kind returns the account's kind, or "" if the id is malformed.
+func (id AccountID) Kind() AccountKind {
+	a, _ := ParseAccount(id)
+	return a.Kind
+}
+
+// Port returns the port of a player or hold account, or "" otherwise.
+func (id AccountID) Port() string {
+	a, _ := ParseAccount(id)
+	return a.Port
+}
+
+// Owner returns the player of a player or hold account, or "" otherwise.
+func (id AccountID) Owner() string {
+	if a, _ := ParseAccount(id); a.Kind != KindSystem {
+		return a.Owner
+	}
+	return ""
+}
+
+// MayGoNegative reports whether the account is allowed a negative balance.
+// Malformed ids never may.
+func (id AccountID) MayGoNegative() bool {
+	a, err := ParseAccount(id)
+	return err == nil && a.MayGoNegative()
 }
 
 // validName accepts 1-64 chars of [a-z0-9_-].
