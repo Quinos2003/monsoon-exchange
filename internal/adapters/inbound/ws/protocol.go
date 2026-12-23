@@ -4,12 +4,14 @@ import (
 	"errors"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
+	"github.com/Quinos2003/monsoon-exchange/internal/core/ports"
 	"github.com/Quinos2003/monsoon-exchange/internal/core/service"
 )
 
 // Inbound is any client message. Type selects which fields matter.
 //
-//	{"type":"hello","player":"asha"}
+//	{"type":"hello","player":"asha"}                      register a new name
+//	{"type":"hello","player":"asha","secret":"<base64url>"} log in
 //	{"type":"place","reqId":"1","good":"RICE","coid":"c1","side":"buy","orderType":"limit","price":120,"qty":5}
 //	{"type":"place","reqId":"2","good":"RICE","coid":"c2","side":"buy","orderType":"market","qty":5,"budget":900}
 //	{"type":"cancel","reqId":"3","good":"RICE","orderId":7}
@@ -17,6 +19,7 @@ type Inbound struct {
 	Type      string `json:"type"`
 	ReqID     string `json:"reqId,omitempty"`
 	Player    string `json:"player,omitempty"`
+	Secret    string `json:"secret,omitempty"`
 	Good      string `json:"good,omitempty"`
 	COID      string `json:"coid,omitempty"`
 	Side      string `json:"side,omitempty"`
@@ -34,13 +37,16 @@ const (
 	TypeBook     = "book"
 	TypeAck      = "ack"
 	TypeTrade    = "trade"
+	TypeFill     = "fill"
 	TypeError    = "error"
 )
 
-// Welcome answers hello.
+// Welcome answers hello. Secret is set only when the hello registered the
+// name: it is shown once and is the only way to log in as that player again.
 type Welcome struct {
 	Type   string   `json:"type"`
 	Player string   `json:"player"`
+	Secret string   `json:"secret,omitempty"`
 	Port   string   `json:"port"`
 	Goods  []string `json:"goods"`
 }
@@ -77,7 +83,6 @@ type Event struct {
 	Price    int64  `json:"price,omitempty"`
 	Qty      int64  `json:"qty,omitempty"`
 	Reason   string `json:"reason,omitempty"`
-	Maker    string `json:"maker,omitempty"`
 	Replayed bool   `json:"replayed,omitempty"`
 }
 
@@ -98,6 +103,19 @@ type Trade struct {
 	Side  string `json:"side"`
 }
 
+// Fill tells one party of a trade about their own order: its id, side, the
+// fill's price and qty, and how much of the order is still unfilled.
+type Fill struct {
+	Type      string `json:"type"`
+	Good      string `json:"good"`
+	Seq       uint64 `json:"seq"`
+	OrderID   uint64 `json:"orderId"`
+	Side      string `json:"side"`
+	Price     int64  `json:"price"`
+	Qty       int64  `json:"qty"`
+	Remaining int64  `json:"remaining"`
+}
+
 // Error reports a failed request. Code is stable; Message is for humans.
 type Error struct {
 	Type    string `json:"type"`
@@ -106,17 +124,37 @@ type Error struct {
 	Message string `json:"message"`
 }
 
-// Error codes.
+// Error codes. Each has one fixed client-facing message; details go to the
+// server log only.
 const (
-	CodeBadRequest     = "bad-request"
-	CodeNeedHello      = "hello-first"
-	CodeFunds          = "insufficient-funds"
-	CodeConflict       = "idempotency-conflict"
-	CodeUnknownGood    = "unknown-good"
-	CodeHalted         = "halted"
-	CodeInvalidAccount = "invalid-player"
-	CodeInternal       = "internal"
+	CodeBadRequest         = "bad-request"
+	CodeNeedHello          = "hello-first"
+	CodeFunds              = "insufficient-funds"
+	CodeConflict           = "idempotency-conflict"
+	CodeUnknownGood        = "unknown-good"
+	CodeHalted             = "halted"
+	CodeInvalidPlayer      = "invalid-player"
+	CodeNameTaken          = "name-taken"
+	CodeBadCredentials     = "bad-credentials"
+	CodeRegistrationClosed = "registration-closed"
+	CodeRateLimited        = "rate-limited"
+	CodeInternal           = "internal"
 )
+
+var codeMessages = map[string]string{
+	CodeBadRequest:         "malformed or unknown request",
+	CodeNeedHello:          "send hello first",
+	CodeFunds:              "not enough funds",
+	CodeConflict:           "client order id already used for a different order",
+	CodeUnknownGood:        "no market for that good",
+	CodeHalted:             "market halted",
+	CodeInvalidPlayer:      "names are 1-64 of a-z, 0-9, - or _",
+	CodeNameTaken:          "that name is taken; log in with its secret",
+	CodeBadCredentials:     "unknown name or wrong secret",
+	CodeRegistrationClosed: "registration is closed",
+	CodeRateLimited:        "too many requests; slow down",
+	CodeInternal:           "internal error",
+}
 
 func errorCode(err error) string {
 	switch {
@@ -128,8 +166,14 @@ func errorCode(err error) string {
 		return CodeUnknownGood
 	case errors.Is(err, service.ErrHalted):
 		return CodeHalted
-	case errors.Is(err, domain.ErrInvalidAccount):
-		return CodeInvalidAccount
+	case errors.Is(err, domain.ErrInvalidAccount), errors.Is(err, service.ErrWeakSecret):
+		return CodeInvalidPlayer
+	case errors.Is(err, ports.ErrPlayerExists):
+		return CodeNameTaken
+	case errors.Is(err, ports.ErrPlayerLimit):
+		return CodeRegistrationClosed
+	case errors.Is(err, service.ErrBadCredentials):
+		return CodeBadCredentials
 	}
 	return CodeInternal
 }
@@ -171,7 +215,7 @@ func parseType(s string) domain.OrderType {
 
 func toEvent(e domain.Event) Event {
 	return Event{Seq: e.Seq, Kind: kindNames[e.Kind], OrderID: e.OrderID, COID: e.ClientOrderID,
-		Side: sideName(e.Side), Price: e.Price, Qty: e.Qty, Reason: e.Reason, Maker: e.Maker, Replayed: e.Replayed}
+		Side: sideName(e.Side), Price: e.Price, Qty: e.Qty, Reason: e.Reason, Replayed: e.Replayed}
 }
 
 func toLevels(ls []domain.DepthLevel) []Level {
