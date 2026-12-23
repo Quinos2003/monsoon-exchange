@@ -1,6 +1,27 @@
 // Package archtest enforces the hexagonal boundaries of the codebase. Its
-// tests run Check against the repository; the rules live here so they can
-// also be tested against synthetic trees.
+// tests run Check and TransitiveCoreDeps against the repository; the rules
+// live here so they can also be tested against synthetic trees.
+//
+// Import rules (all files, tests included):
+//   - core/domain imports the standard library only.
+//   - core/ports imports domain; core/service imports domain and ports.
+//   - core never imports third-party modules, adapters, cmd, other internal
+//     packages, or infrastructure stdlib (forbiddenCoreStd), and never uses
+//     dot imports.
+//   - inbound adapters import core domain, ports and service; outbound
+//     adapters import core domain and ports only. Neither imports the other.
+//   - only cmd imports adapters (besides adapters themselves); nothing but
+//     cmd imports cmd.
+//
+// Determinism and money rules (non-test core files):
+//   - no randomness packages, hash/maphash, wall-clock or timer calls,
+//     time.Local, time.LoadLocation, context.WithTimeout or WithDeadline.
+//   - no floating point: float/complex types, float literals, strconv float
+//     conversions or float-returning math functions.
+//
+// TransitiveCoreDeps additionally checks the non-test dependency closure of
+// the core with `go list -deps`. Both checks shell out to `go list`, so a Go
+// toolchain must be on PATH.
 package archtest
 
 import (
@@ -41,21 +62,44 @@ var forbiddenCoreStd = []string{
 
 // nondeterministic packages may not be used by non-test core code; ids and
 // randomness come through ports.
-var nondeterministic = []string{"math/rand", "math/rand/v2", "crypto/rand"}
+var nondeterministic = []string{"math/rand", "math/rand/v2", "crypto/rand", "hash/maphash"}
 
-// wallClock are time functions core code must not call; time comes through a
-// clock port. time.Time and time.Duration remain fine.
-var wallClock = map[string]bool{
-	"Now": true, "Since": true, "Until": true, "After": true, "AfterFunc": true,
-	"Sleep": true, "NewTimer": true, "NewTicker": true, "Tick": true,
+// bannedCalls lists, per import path, the selectors non-test core code may
+// not use, with the reason.
+var bannedCalls = map[string]map[string]string{
+	"time": setOf("use a clock port",
+		"Now", "Since", "Until", "After", "AfterFunc", "Sleep", "NewTimer",
+		"NewTicker", "Tick", "Local", "LoadLocation"),
+	"context": setOf("deadlines read the wall clock; set them in adapters",
+		"WithTimeout", "WithDeadline", "WithTimeoutCause", "WithDeadlineCause"),
+	"strconv": setOf("money and quantities are integers",
+		"ParseFloat", "FormatFloat", "AppendFloat", "ParseComplex", "FormatComplex"),
+	"math": setOf("money and quantities are integers",
+		"Sqrt", "Pow", "Pow10", "Floor", "Ceil", "Round", "RoundToEven", "Trunc",
+		"Log", "Log10", "Log1p", "Log2", "Logb", "Exp", "Exp2", "Expm1", "Mod",
+		"Modf", "Float32bits", "Float32frombits", "Float64bits", "Float64frombits",
+		"Abs", "Max", "Min", "Inf", "NaN", "Hypot", "Cbrt"),
 }
+
+var floatTypes = map[string]bool{"float32": true, "float64": true, "complex64": true, "complex128": true}
+
+func setOf(reason string, names ...string) map[string]string {
+	m := make(map[string]string, len(names))
+	for _, n := range names {
+		m[n] = reason
+	}
+	return m
+}
+
+// skipDirs are never walked.
+var skipDirs = map[string]bool{".git": true, "vendor": true, "node_modules": true, "client": true, "testdata": true}
 
 // within reports whether pkg is base or below it.
 func within(pkg, base string) bool {
 	return pkg == base || strings.HasPrefix(pkg, base+"/")
 }
 
-func withinAny(pkg string, bases []string) bool {
+func withinAny(pkg string, bases ...string) bool {
 	for _, b := range bases {
 		if within(pkg, b) {
 			return true
@@ -79,7 +123,7 @@ func isStd(p string) bool {
 			return
 		}
 		stdSet = map[string]bool{"C": true}
-		for _, l := range strings.Fields(string(out)) {
+		for l := range strings.FieldsSeq(string(out)) {
 			stdSet[l] = true
 		}
 	})
@@ -104,7 +148,7 @@ func importRule(pkg, imp string, test bool) string {
 			case within(pkg, coreService):
 				allowed = []string{coreDomain, corePorts, coreService}
 			}
-			if !withinAny(imp, allowed) {
+			if !withinAny(imp, allowed...) {
 				return "core layer imports outside its allowed layers"
 			}
 			return ""
@@ -112,62 +156,68 @@ func importRule(pkg, imp string, test bool) string {
 		if !isStd(imp) {
 			return "core may not import third-party modules"
 		}
-		if withinAny(imp, forbiddenCoreStd) {
+		if withinAny(imp, forbiddenCoreStd...) {
 			return "infra stdlib package belongs in an adapter"
 		}
-		if !test && withinAny(imp, nondeterministic) {
-			return "randomness in core must come through a port"
+		if !test && withinAny(imp, nondeterministic...) {
+			return "nondeterminism in core must come through a port"
 		}
 	case within(pkg, inbound):
 		if within(imp, outbound) {
 			return "inbound adapters may not import outbound adapters"
 		}
+		if within(imp, coreRoot) && !withinAny(imp, coreDomain, corePorts, coreService) {
+			return "inbound adapters import core domain, ports and service only"
+		}
 	case within(pkg, outbound):
 		if within(imp, inbound) {
 			return "outbound adapters may not import inbound adapters"
+		}
+		if within(imp, coreRoot) && !withinAny(imp, coreDomain, corePorts) {
+			return "outbound adapters import core domain and ports only"
 		}
 	}
 	if !within(pkg, cmdRoot) && within(imp, cmdRoot) {
 		return "only cmd may import cmd"
 	}
-	if within(imp, adapters) && !within(pkg, cmdRoot) && !within(pkg, adapters) {
+	if within(imp, adapters) && !withinAny(pkg, cmdRoot, adapters) {
 		return "only cmd and adapters may import adapters"
 	}
 	return ""
 }
 
-// Check walks internal/ and cmd/ under moduleRoot (laid out like this module)
-// and returns every rule violation, sorted.
+// Check walks moduleRoot (laid out like this module) and returns every rule
+// violation, sorted.
 func Check(moduleRoot string) ([]string, error) {
 	var problems []string
 	fset := token.NewFileSet()
-	for _, top := range []string{"internal", "cmd"} {
-		root := filepath.Join(moduleRoot, top)
-		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				if top == "cmd" && p == root {
-					return fs.SkipDir
-				}
-				return err
-			}
-			if d.IsDir() || !strings.HasSuffix(p, ".go") {
-				return nil
-			}
-			rel, err := filepath.Rel(moduleRoot, filepath.Dir(p))
-			if err != nil {
-				return err
-			}
-			pkg := path.Join(Module, filepath.ToSlash(rel))
-			f, err := parser.ParseFile(fset, p, nil, 0)
-			if err != nil {
-				return err
-			}
-			problems = append(problems, checkFile(p, pkg, f)...)
-			return nil
-		})
+	err := filepath.WalkDir(moduleRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil, err
+			return err
 		}
+		if d.IsDir() {
+			if p != moduleRoot && (skipDirs[d.Name()] || strings.HasPrefix(d.Name(), ".") || strings.HasPrefix(d.Name(), "_")) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(p, ".go") {
+			return nil
+		}
+		rel, err := filepath.Rel(moduleRoot, filepath.Dir(p))
+		if err != nil {
+			return err
+		}
+		pkg := path.Join(Module, filepath.ToSlash(rel))
+		f, err := parser.ParseFile(fset, p, nil, 0)
+		if err != nil {
+			return err
+		}
+		problems = append(problems, checkFile(p, pkg, f)...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	sort.Strings(problems)
 	return problems, nil
@@ -175,33 +225,50 @@ func Check(moduleRoot string) ([]string, error) {
 
 func checkFile(file, pkg string, f *ast.File) []string {
 	var out []string
+	add := func(format string, args ...any) {
+		out = append(out, file+": "+fmt.Sprintf(format, args...))
+	}
 	test := strings.HasSuffix(file, "_test.go")
-	timeName := ""
+	core := within(pkg, coreRoot)
+	// names maps a local import name to the banned-call table of its path.
+	names := map[string]map[string]string{}
 	for _, imp := range f.Imports {
 		p, _ := strconv.Unquote(imp.Path.Value)
 		if why := importRule(pkg, p, test); why != "" {
-			out = append(out, fmt.Sprintf("%s imports %q: %s", file, p, why))
+			add("imports %q: %s", p, why)
 		}
-		if p == "time" {
-			timeName = "time"
+		if core && imp.Name != nil && imp.Name.Name == "." {
+			add("dot-imports %q: dot imports hide banned calls", p)
+		}
+		if banned, ok := bannedCalls[p]; ok {
+			local := path.Base(p)
 			if imp.Name != nil {
-				timeName = imp.Name.Name
+				local = imp.Name.Name
 			}
+			names[local] = banned
 		}
 	}
-	if !within(pkg, coreRoot) {
+	if core && !withinAny(pkg, coreDomain, corePorts, coreService) {
+		add("package %s is not a core layer (domain, ports, service)", pkg)
+	}
+	if !core || test {
 		return out
 	}
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.SelectorExpr:
-			if id, ok := x.X.(*ast.Ident); ok && !test && timeName != "" &&
-				id.Name == timeName && wallClock[x.Sel.Name] {
-				out = append(out, fmt.Sprintf("%s calls time.%s: use a clock port", file, x.Sel.Name))
+			if id, ok := x.X.(*ast.Ident); ok {
+				if why, banned := names[id.Name][x.Sel.Name]; banned {
+					add("uses %s.%s: %s", id.Name, x.Sel.Name, why)
+				}
 			}
 		case *ast.Ident:
-			if within(pkg, coreDomain) && (x.Name == "float32" || x.Name == "float64") {
-				out = append(out, fmt.Sprintf("%s uses %s: money and quantities are integers", file, x.Name))
+			if floatTypes[x.Name] {
+				add("uses %s: money and quantities are integers", x.Name)
+			}
+		case *ast.BasicLit:
+			if x.Kind == token.FLOAT || x.Kind == token.IMAG {
+				add("has literal %s: money and quantities are integers", x.Value)
 			}
 		}
 		return true
@@ -219,10 +286,10 @@ func TransitiveCoreDeps(moduleRoot string) ([]string, error) {
 		return nil, fmt.Errorf("go list -deps: %w", err)
 	}
 	var bad []string
-	for _, p := range strings.Fields(string(out)) {
+	for p := range strings.FieldsSeq(string(out)) {
 		switch {
 		case within(p, Module):
-		case withinAny(p, []string{"net", "database/sql", "os/exec"}):
+		case withinAny(p, "net", "database/sql", "os/exec"):
 			bad = append(bad, p)
 		case !isStd(p) && !strings.HasPrefix(p, "vendor/") && !strings.HasPrefix(p, "internal/"):
 			bad = append(bad, p)
