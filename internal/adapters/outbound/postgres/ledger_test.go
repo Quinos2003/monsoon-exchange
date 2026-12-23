@@ -245,3 +245,23 @@ func TestLockTimeoutIsRetryable(t *testing.T) {
 		t.Fatalf("want ErrRetryable, got %v", err)
 	}
 }
+
+// TestUniqueViolationOnOtherEntryConstraint adds a second unique constraint
+// to ledger_entries in this test's schema, so a violation of it happens in
+// the same INSERT that ErrDuplicateKey is mapped from. Only the named
+// idempotency constraint may map to ErrDuplicateKey.
+func TestUniqueViolationOnOtherEntryConstraint(t *testing.T) {
+	pool := testPool(t)
+	if _, err := pool.Exec(ctx, `ALTER TABLE ledger_entries ADD CONSTRAINT test_kind_fp_unique UNIQUE (kind, fingerprint)`); err != nil {
+		t.Fatal(err)
+	}
+	s := NewLedgerStore(pool)
+	if err := appendDirect(s, "a", mint("k1", 5)); err != nil {
+		t.Fatal(err)
+	}
+	// Different key, same kind and fingerprint.
+	err := appendDirect(s, "a", mint("k2", 5))
+	if err == nil || errors.Is(err, ports.ErrDuplicateKey) {
+		t.Fatalf("want a non-duplicate-key error, got %v", err)
+	}
+}
