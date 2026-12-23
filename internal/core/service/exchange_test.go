@@ -87,7 +87,13 @@ func (c *counterEpochs) Acquire(_ context.Context, port string) (ports.EpochLeas
 	}
 	c.held[port] = true
 	c.next++
-	return ports.EpochLease{Epoch: c.next, Release: func() { c.held[port] = false }}, nil
+	return ports.EpochLease{Epoch: c.next, Release: func() { c.held[port] = false },
+		Alive: func(context.Context) error {
+			if !c.held[port] {
+				return ports.ErrLeaseLost
+			}
+			return nil
+		}}, nil
 }
 
 func open(t *testing.T, l ports.Ledger, e *counterEpochs) *Exchange {
