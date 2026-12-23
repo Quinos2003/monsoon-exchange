@@ -153,6 +153,88 @@ func TestCheckOnSyntheticTree(t *testing.T) {
 	}
 }
 
+// TestCheckFollowups covers nested skip dirs, the math allowlist, big.Float,
+// a bridging adapter directory and concurrency in the domain.
+func TestCheckFollowups(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"internal/core/service/client/c.go":           "package client\nimport _ \"github.com/jackc/pgx/v5\"\n",
+		"internal/core/domain/vendor/v.go":            "package vendor\nimport _ \"net\"\n",
+		"internal/adapters/inbound/node_modules/n.go": "package node_modules\nimport _ \"" + outbound + "/memory\"\n",
+		"internal/core/domain/testdata/t.go":          "package t\nimport _ \"net\"\n",
+		"internal/core/domain/_old/o.go":              "package o\nimport _ \"net\"\n",
+		"internal/core/domain/ints.go":                "package domain\nimport \"math\"\nconst A, B, C = math.MaxInt64, math.MinInt32, math.MaxUint16\n",
+		"internal/core/domain/sin.go":                 "package domain\nimport \"math\"\nvar _ = math.Sin\nvar _ = math.IsNaN\nconst P = math.Pi\n",
+		"internal/core/domain/big.go":                 "package domain\nimport \"math/big\"\nvar _ = big.NewFloat\nvar _ big.Int\nvar _ big.Rat\n",
+		"internal/core/domain/conc.go":                "package domain\nfunc F(c chan int) { go F(c); select {} }\n",
+		"internal/core/service/conc.go":               "package service\nfunc F(c chan int) { go F(c) }\n",
+		"internal/adapters/shared/s.go":               "package shared\nimport _ \"" + outbound + "/memory\"\n",
+	})
+	problems, err := Check(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{
+		"client/c.go: ":                   1,
+		"vendor/v.go: ":                   1,
+		"node_modules/n.go: ":             1,
+		"sin.go: uses math.":              3,
+		"big.go: uses big.NewFloat":       1,
+		"domain/conc.go: uses goroutines": 3,
+		"shared/s.go: package":            1,
+	}
+	total := 0
+	for w, n := range want {
+		got := 0
+		for _, p := range problems {
+			if strings.Contains(p, w) {
+				got++
+			}
+		}
+		if got != n {
+			t.Errorf("%d problems containing %q, want %d", got, w, n)
+		}
+		total += n
+	}
+	if len(problems) != total {
+		t.Errorf("got %d problems, want %d:\n%s", len(problems), total, strings.Join(problems, "\n"))
+	}
+}
+
+func TestBannedSelector(t *testing.T) {
+	cases := map[[2]string]bool{
+		{"math", "MaxInt64"}: false, {"math", "MinInt"}: false, {"math", "MaxUint32"}: false,
+		{"math", "Sin"}: true, {"math", "IsNaN"}: true, {"math", "Pi"}: true, {"math", "Abs"}: true,
+		{"math/big", "NewFloat"}: true, {"math/big", "Float"}: true, {"math/big", "NewInt"}: false,
+		{"time", "Now"}: true, {"time", "Duration"}: false, {"context", "WithTimeout"}: true,
+		{"context", "WithCancel"}: false, {"strconv", "Itoa"}: false,
+	}
+	for c, bad := range cases {
+		if got := bannedSelector(c[0], c[1]) != ""; got != bad {
+			t.Errorf("bannedSelector(%s, %s) = %v, want %v", c[0], c[1], got, bad)
+		}
+	}
+}
+
+// TestTransitiveDepsCatchesThirdParty builds a throwaway module whose core
+// imports a locally replaced fake dependency.
+func TestTransitiveDepsCatchesThirdParty(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"go.mod":                         "module " + Module + "\n\ngo 1.22\n\nrequire example.com/fake v0.0.0\n\nreplace example.com/fake => ./fake\n",
+		"fake/go.mod":                    "module example.com/fake\n\ngo 1.22\n",
+		"fake/fake.go":                   "package fake\n",
+		"internal/core/domain/domain.go": "package domain\nimport _ \"example.com/fake\"\n",
+	})
+	bad, err := TransitiveCoreDeps(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(bad, "example.com/fake") {
+		t.Fatalf("third-party dep not reported; got %v", bad)
+	}
+}
+
 func TestCheckWithoutInternalDir(t *testing.T) {
 	problems, err := Check(t.TempDir())
 	if err != nil || len(problems) != 0 {
