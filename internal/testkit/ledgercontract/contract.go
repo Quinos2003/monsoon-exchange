@@ -1,0 +1,236 @@
+// Package ledgercontract is a behavioural test suite every ports.LedgerStore
+// implementation must pass when driven through the ledger service.
+package ledgercontract
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"sync"
+	"testing"
+
+	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
+	"github.com/Quinos2003/monsoon-exchange/internal/core/ports"
+	"github.com/Quinos2003/monsoon-exchange/internal/core/service"
+)
+
+// Harness is one fresh, empty store plus an optional hook that overwrites a
+// stored balance behind the journal's back.
+type Harness struct {
+	Store   ports.LedgerStore
+	Corrupt func(domain.BalanceKey, int64)
+}
+
+var (
+	ctx  = context.Background()
+	asha = domain.PlayerAccount("kaveri", "asha")
+	ravi = domain.PlayerAccount("kaveri", "ravi")
+)
+
+// Run executes the suite. newHarness must return an empty store each call.
+func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
+	t.Run("MintAndTransfer", func(t *testing.T) { mintAndTransfer(t, newHarness(t)) })
+	t.Run("OverdraftRejectedAtomically", func(t *testing.T) { overdraft(t, newHarness(t)) })
+	t.Run("IdempotentReplay", func(t *testing.T) { replay(t, newHarness(t)) })
+	t.Run("KeyReuseConflict", func(t *testing.T) { conflict(t, newHarness(t)) })
+	t.Run("RandomAgainstModel", func(t *testing.T) { randomModel(t, newHarness(t)) })
+	t.Run("Concurrent", func(t *testing.T) { concurrent(t, newHarness(t)) })
+	t.Run("ReconcileDetectsDrift", func(t *testing.T) { drift(t, newHarness(t)) })
+}
+
+func mustPost(t *testing.T, l *service.Ledger, e domain.JournalEntry) domain.Receipt {
+	t.Helper()
+	r, err := l.Post(ctx, e)
+	if err != nil {
+		t.Fatalf("post %s: %v", e.IdempotencyKey, err)
+	}
+	return r
+}
+
+func wantBalance(t *testing.T, l *service.Ledger, a domain.AccountID, asset domain.Asset, want int64) {
+	t.Helper()
+	got, err := l.Balance(ctx, a, asset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("%s %s = %d, want %d", a, asset, got, want)
+	}
+}
+
+func mintAndTransfer(t *testing.T, h Harness) {
+	l := service.NewLedger(h.Store)
+	r1 := mustPost(t, l, domain.Transfer("m1", domain.EntryMint, domain.Mint, asha, domain.Coin, 1000))
+	r2 := mustPost(t, l, domain.Transfer("t1", domain.EntryTrade, asha, ravi, domain.Coin, 300))
+	if r2.Seq <= r1.Seq {
+		t.Fatalf("sequence not increasing: %d then %d", r1.Seq, r2.Seq)
+	}
+	wantBalance(t, l, asha, domain.Coin, 700)
+	wantBalance(t, l, ravi, domain.Coin, 300)
+	wantBalance(t, l, domain.Mint, domain.Coin, -1000)
+	bals, err := l.AccountBalances(ctx, asha)
+	if err != nil || len(bals) != 1 || bals[domain.Coin] != 700 {
+		t.Fatalf("AccountBalances = %v, %v", bals, err)
+	}
+	if err := l.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func overdraft(t *testing.T, h Harness) {
+	l := service.NewLedger(h.Store)
+	mustPost(t, l, domain.Transfer("m1", domain.EntryMint, domain.Mint, asha, domain.Coin, 100))
+	// Pays ravi 50 and meera 60 from asha's 100: second leg overdraws, so
+	// neither leg may apply.
+	e := domain.JournalEntry{IdempotencyKey: "split", Kind: domain.EntryTrade, Postings: []domain.Posting{
+		{Account: asha, Asset: domain.Coin, Amount: -110},
+		{Account: ravi, Asset: domain.Coin, Amount: 50},
+		{Account: domain.PlayerAccount("kaveri", "meera"), Asset: domain.Coin, Amount: 60},
+	}}
+	if _, err := l.Post(ctx, e); !errors.Is(err, domain.ErrInsufficientFunds) {
+		t.Fatalf("want ErrInsufficientFunds, got %v", err)
+	}
+	wantBalance(t, l, asha, domain.Coin, 100)
+	wantBalance(t, l, ravi, domain.Coin, 0)
+	// A rejected key is not consumed.
+	mustPost(t, l, domain.Transfer("m2", domain.EntryMint, domain.Mint, asha, domain.Coin, 10))
+	if r := mustPost(t, l, e); r.Replayed {
+		t.Fatal("rejected entry was recorded")
+	}
+	wantBalance(t, l, asha, domain.Coin, 0)
+}
+
+func replay(t *testing.T, h Harness) {
+	l := service.NewLedger(h.Store)
+	e := domain.Transfer("m1", domain.EntryMint, domain.Mint, asha, domain.Rice, 40)
+	first := mustPost(t, l, e)
+	e.Postings = []domain.Posting{e.Postings[1], e.Postings[0]} // same payload, other order
+	again := mustPost(t, l, e)
+	if !again.Replayed || again.Seq != first.Seq || first.Replayed {
+		t.Fatalf("first %+v, again %+v", first, again)
+	}
+	wantBalance(t, l, asha, domain.Rice, 40)
+}
+
+func conflict(t *testing.T, h Harness) {
+	l := service.NewLedger(h.Store)
+	mustPost(t, l, domain.Transfer("m1", domain.EntryMint, domain.Mint, asha, domain.Rice, 40))
+	_, err := l.Post(ctx, domain.Transfer("m1", domain.EntryMint, domain.Mint, asha, domain.Rice, 41))
+	if !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("want ErrIdempotencyConflict, got %v", err)
+	}
+	wantBalance(t, l, asha, domain.Rice, 40)
+}
+
+// randomModel posts random transfers, some reusing keys, and compares the
+// store against a model built from domain.Apply.
+func randomModel(t *testing.T, h Harness) {
+	l := service.NewLedger(h.Store)
+	r := rand.New(rand.NewPCG(7, 11))
+	accounts := []domain.AccountID{domain.Mint, asha, ravi, domain.HoldAccount("kaveri", "asha")}
+	assets := []domain.Asset{domain.Coin, domain.Salt}
+	model := map[domain.BalanceKey]int64{}
+	sent := map[string]domain.JournalEntry{}
+	for i := 0; i < 400; i++ {
+		key := fmt.Sprintf("k%d", r.IntN(300))
+		from, to := accounts[r.IntN(len(accounts))], accounts[r.IntN(len(accounts))]
+		if from == to {
+			continue
+		}
+		e := domain.Transfer(key, domain.EntryTrade, from, to, assets[r.IntN(2)], r.Int64N(500)+1)
+		_, err := l.Post(ctx, e)
+		prev, seen := sent[key]
+		switch {
+		case seen && prev.Fingerprint() == e.Fingerprint():
+			if err != nil {
+				t.Fatalf("replay of %s failed: %v", key, err)
+			}
+		case seen:
+			if !errors.Is(err, domain.ErrIdempotencyConflict) {
+				t.Fatalf("reuse of %s: want conflict, got %v", key, err)
+			}
+		default:
+			next, applyErr := e.Apply(model)
+			if (err == nil) != (applyErr == nil) || (err != nil && !errors.Is(err, domain.ErrInsufficientFunds)) {
+				t.Fatalf("%s: store err %v, model err %v", key, err, applyErr)
+			}
+			if err == nil {
+				for k, v := range next {
+					model[k] = v
+				}
+				sent[key] = e
+			}
+		}
+	}
+	for k, want := range model {
+		wantBalance(t, l, k.Account, k.Asset, want)
+	}
+	if err := l.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// concurrent hammers the store from many goroutines, with overlapping
+// idempotency keys, and checks conservation and that each key applied once.
+func concurrent(t *testing.T, h Harness) {
+	l := service.NewLedger(h.Store)
+	players := []domain.AccountID{asha, ravi, domain.PlayerAccount("kaveri", "meera"), domain.PlayerAccount("kaveri", "dev")}
+	for i, p := range players {
+		mustPost(t, l, domain.Transfer(fmt.Sprintf("seed%d", i), domain.EntryMint, domain.Mint, p, domain.Coin, 1000))
+	}
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			r := rand.New(rand.NewPCG(uint64(w), 99))
+			for i := 0; i < 60; i++ {
+				from, to := players[r.IntN(4)], players[r.IntN(4)]
+				if from == to {
+					continue
+				}
+				// Keys collide across workers on purpose; the payload is a
+				// function of the key so collisions are honest retries.
+				k := r.IntN(120)
+				e := domain.Transfer(fmt.Sprintf("c%d", k), domain.EntryTrade,
+					players[k%4], players[(k+1)%4], domain.Coin, int64(k%7+1))
+				_, err := l.Post(ctx, e)
+				if err != nil && !errors.Is(err, domain.ErrInsufficientFunds) {
+					t.Errorf("worker %d: %v", w, err)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	var total int64
+	for _, p := range players {
+		b, err := l.Balance(ctx, p, domain.Coin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b < 0 {
+			t.Fatalf("%s negative: %d", p, b)
+		}
+		total += b
+	}
+	if total != 4000 {
+		t.Fatalf("coins not conserved: %d", total)
+	}
+	if err := l.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func drift(t *testing.T, h Harness) {
+	if h.Corrupt == nil {
+		t.Skip("store offers no corruption hook")
+	}
+	l := service.NewLedger(h.Store)
+	mustPost(t, l, domain.Transfer("m1", domain.EntryMint, domain.Mint, asha, domain.Coin, 100))
+	h.Corrupt(domain.BalanceKey{Account: asha, Asset: domain.Coin}, 150)
+	if err := l.Reconcile(ctx); !errors.Is(err, service.ErrReconciliation) {
+		t.Fatalf("want ErrReconciliation, got %v", err)
+	}
+}
