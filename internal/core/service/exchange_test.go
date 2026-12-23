@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"testing"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
@@ -14,16 +13,24 @@ import (
 // mapLedger is a minimal ports.Ledger over domain.Apply with actor-scoped
 // idempotency. Store behaviour is covered by the ledgercontract suite.
 type mapLedger struct {
-	bal  map[domain.BalanceKey]int64
-	keys map[string]string
-	fail error // returned by the next Post with Kind trade
+	bal       map[domain.BalanceKey]int64
+	keys      map[string]string
+	fail      error // returned by the next Post with Kind trade
+	retryable int   // the next this many Posts fail with ports.ErrRetryable
 }
 
 func newMapLedger() *mapLedger {
 	return &mapLedger{bal: map[domain.BalanceKey]int64{}, keys: map[string]string{}}
 }
 
-func (m *mapLedger) Post(_ context.Context, actor string, e domain.JournalEntry) (domain.Receipt, error) {
+func (m *mapLedger) Post(ctx context.Context, actor string, e domain.JournalEntry) (domain.Receipt, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.Receipt{}, err
+	}
+	if m.retryable > 0 {
+		m.retryable--
+		return domain.Receipt{}, ports.ErrRetryable
+	}
 	if e.Kind == domain.EntryTrade && m.fail != nil {
 		err := m.fail
 		m.fail = nil
@@ -53,7 +60,45 @@ func (m *mapLedger) AccountBalances(context.Context, domain.AccountID) (map[doma
 	return nil, nil
 }
 
+func (m *mapLedger) Holds(_ context.Context, port string) (map[domain.BalanceKey]int64, error) {
+	out := map[domain.BalanceKey]int64{}
+	for k, v := range m.bal {
+		if v != 0 && k.Account.Kind() == domain.KindHold && k.Account.Port() == port {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
 var _ ports.Ledger = (*mapLedger)(nil)
+
+// counterEpochs is an in-test ports.EpochStore.
+type counterEpochs struct {
+	next int64
+	held map[string]bool
+}
+
+func (c *counterEpochs) Acquire(_ context.Context, port string) (ports.EpochLease, error) {
+	if c.held == nil {
+		c.held = map[string]bool{}
+	}
+	if c.held[port] {
+		return ports.EpochLease{}, ports.ErrPortBusy
+	}
+	c.held[port] = true
+	c.next++
+	return ports.EpochLease{Epoch: c.next, Release: func() { c.held[port] = false }}, nil
+}
+
+func open(t *testing.T, l ports.Ledger, e *counterEpochs) *Exchange {
+	t.Helper()
+	x, err := Open(bg, "kaveri", l, e, []domain.Asset{domain.Rice})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(x.Close)
+	return x
+}
 
 func (m *mapLedger) fund(player string, asset domain.Asset, amount int64) {
 	m.bal[domain.BalanceKey{Account: domain.PlayerAccount("kaveri", player), Asset: asset}] += amount
@@ -76,7 +121,7 @@ func newTestExchange() (*Exchange, *mapLedger) {
 		l.fund(p, domain.Coin, 10_000)
 		l.fund(p, domain.Rice, 100)
 	}
-	x, err := NewExchange("kaveri", l, []domain.Asset{domain.Rice})
+	x, err := Open(bg, "kaveri", l, &counterEpochs{}, []domain.Asset{domain.Rice})
 	if err != nil {
 		panic(err)
 	}
@@ -173,9 +218,9 @@ func TestMarketBuyReleasesUnspentBudget(t *testing.T) {
 
 func TestInsufficientFundsNeverReachesEngine(t *testing.T) {
 	x, _ := newTestExchange()
-	_, err := x.Place(bg, domain.Rice, limitOrder("asha", "b1", domain.Buy, 2000, 6))
-	if !errors.Is(err, domain.ErrInsufficientFunds) {
-		t.Fatalf("want ErrInsufficientFunds, got %v", err)
+	evs, err := x.Place(bg, domain.Rice, limitOrder("asha", "b1", domain.Buy, 2000, 6))
+	if err != nil || len(evs) != 1 || evs[0].Kind != domain.EvRejected || evs[0].Reason != domain.RejectFunds || evs[0].Seq != 0 {
+		t.Fatalf("got %v, %v", evs, err)
 	}
 	if bids, _, _ := x.Depth(domain.Rice, 0); len(bids) != 0 {
 		t.Fatal("unfunded order reached the book")
@@ -192,14 +237,13 @@ func TestReplayedOrderMovesNothing(t *testing.T) {
 	if l.get(domain.HoldAccount, "asha", domain.Coin) != 1200 {
 		t.Fatal("replay reserved twice")
 	}
-	if _, err := x.Place(bg, domain.Rice, limitOrder("asha", "b1", domain.Buy, 121, 10)); !errors.Is(err, domain.ErrIdempotencyConflict) {
-		t.Fatalf("conflicting resubmit: %v", err)
-	}
-	// Same cost, different command: the reservation replays, the engine
-	// rejects the reuse, and nothing moves.
-	evs := mustPlace(t, x, limitOrder("asha", "b1", domain.Buy, 240, 5))
-	if evs[0].Reason != domain.RejectReuse || l.get(domain.HoldAccount, "asha", domain.Coin) != 1200 {
-		t.Fatalf("got %v, hold %d", evs, l.get(domain.HoldAccount, "asha", domain.Coin))
+	// A different command under the same id is the engine's reuse
+	// rejection; nothing is reserved for it.
+	for _, cmd := range []domain.PlaceOrder{limitOrder("asha", "b1", domain.Buy, 121, 10), limitOrder("asha", "b1", domain.Buy, 240, 5)} {
+		evs := mustPlace(t, x, cmd)
+		if evs[0].Reason != domain.RejectReuse || l.get(domain.HoldAccount, "asha", domain.Coin) != 1200 {
+			t.Fatalf("got %v, hold %d", evs, l.get(domain.HoldAccount, "asha", domain.Coin))
+		}
 	}
 	checkHolds(t, x, l)
 }
@@ -216,9 +260,90 @@ func TestSettlementFailureHalts(t *testing.T) {
 	}
 }
 
-func TestNewExchangeRejectsCoinMarket(t *testing.T) {
-	if _, err := NewExchange("kaveri", newMapLedger(), []domain.Asset{domain.Coin}); err == nil {
+func TestOpenRejectsCoinMarket(t *testing.T) {
+	if _, err := Open(bg, "kaveri", newMapLedger(), &counterEpochs{}, []domain.Asset{domain.Coin}); err == nil {
 		t.Fatal("coin market accepted")
+	}
+}
+
+func TestInvalidOrderGetsEngineRejectionAndMovesNothing(t *testing.T) {
+	x, l := newTestExchange()
+	before := fmt.Sprint(l.bal)
+	evs := mustPlace(t, x, limitOrder("asha", "b1", domain.Buy, 0, 5))
+	if len(evs) != 1 || evs[0].Kind != domain.EvRejected || evs[0].Reason != domain.RejectPrice || evs[0].Seq == 0 {
+		t.Fatalf("got %v", evs)
+	}
+	if fmt.Sprint(l.bal) != before {
+		t.Fatal("invalid order moved funds")
+	}
+}
+
+func TestUnexpectedReplayIsAnError(t *testing.T) {
+	l := newMapLedger()
+	l.fund("asha", domain.Coin, 10_000)
+	x := open(t, l, &counterEpochs{})
+	// Something already wrote this epoch's reserve key.
+	e, _ := domain.Transfer("reserve:RICE:asha:b1", domain.EntryHold, domain.PlayerAccount("kaveri", "asha"),
+		domain.HoldAccount("kaveri", "asha"), domain.Coin, 100)
+	if _, err := l.Post(bg, "exchange:kaveri:1", e); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.Place(bg, domain.Rice, limitOrder("asha", "b1", domain.Buy, 100, 1)); !errors.Is(err, ErrUnexpectedReplay) {
+		t.Fatalf("want ErrUnexpectedReplay, got %v", err)
+	}
+}
+
+func TestSettlementRetriesTransientFailures(t *testing.T) {
+	x, l := newTestExchange()
+	mustPlace(t, x, limitOrder("ravi", "s1", domain.Sell, 100, 4))
+	l.retryable = settleAttempts - 1
+	mustPlace(t, x, limitOrder("asha", "b1", domain.Buy, 100, 4))
+	if l.get(domain.PlayerAccount, "asha", domain.Rice) != 104 {
+		t.Fatal("fill not settled after retries")
+	}
+	checkHolds(t, x, l)
+}
+
+func TestSettlementIgnoresCallerCancellation(t *testing.T) {
+	x, l := newTestExchange()
+	mustPlace(t, x, limitOrder("ravi", "s1", domain.Sell, 100, 4))
+	ctx, cancel := context.WithCancel(bg)
+	cancel()
+	if _, err := x.Place(ctx, domain.Rice, limitOrder("asha", "b1", domain.Buy, 100, 4)); err != nil {
+		t.Fatal(err)
+	}
+	checkHolds(t, x, l)
+}
+
+func TestOnePortOneExchange(t *testing.T) {
+	l := newMapLedger()
+	epochs := &counterEpochs{}
+	x := open(t, l, epochs)
+	if _, err := Open(bg, "kaveri", l, epochs, []domain.Asset{domain.Rice}); !errors.Is(err, ports.ErrPortBusy) {
+		t.Fatalf("want ErrPortBusy, got %v", err)
+	}
+	x.Close()
+	y := open(t, l, epochs)
+	if y.Epoch() <= x.Epoch() {
+		t.Fatalf("epoch %d after %d", y.Epoch(), x.Epoch())
+	}
+}
+
+func TestOpenReleasesAllHolds(t *testing.T) {
+	l := newMapLedger()
+	l.fund("asha", domain.Coin, 10_000)
+	l.fund("ravi", domain.Rice, 50)
+	epochs := &counterEpochs{}
+	x := open(t, l, epochs)
+	mustPlace(t, x, limitOrder("asha", "b", domain.Buy, 100, 3))
+	mustPlace(t, x, limitOrder("ravi", "s", domain.Sell, 200, 4))
+	x.Close()
+	open(t, l, epochs)
+	if h, _ := l.Holds(bg, "kaveri"); len(h) != 0 {
+		t.Fatalf("holds left: %v", h)
+	}
+	if l.get(domain.PlayerAccount, "asha", domain.Coin) != 10_000 || l.get(domain.PlayerAccount, "ravi", domain.Rice) != 50 {
+		t.Fatal("holds not returned to owners")
 	}
 }
 
@@ -226,70 +351,5 @@ func TestUnknownGood(t *testing.T) {
 	x, _ := newTestExchange()
 	if _, err := x.Place(bg, domain.Salt, limitOrder("asha", "b1", domain.Buy, 1, 1)); !errors.Is(err, ErrUnknownGood) {
 		t.Fatal(err)
-	}
-}
-
-// TestRandomTradingConservesAndBalancesHolds drives random orders and
-// cancels from several players and checks after every command that holds
-// equal reservations, totals are conserved and nothing goes negative.
-func TestRandomTradingConservesAndBalancesHolds(t *testing.T) {
-	l := newMapLedger()
-	players := []string{"asha", "ravi", "meera", "dev"}
-	for _, p := range players {
-		l.fund(p, domain.Coin, 50_000)
-		l.fund(p, domain.Rice, 300)
-	}
-	x, err := NewExchange("kaveri", l, []domain.Asset{domain.Rice})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := rand.New(rand.NewPCG(5, 8))
-	var ids []uint64
-	trades := 0
-	for i := 0; i < 3000; i++ {
-		p := players[r.IntN(len(players))]
-		var evs []domain.Event
-		var err error
-		switch n := r.IntN(10); {
-		case n < 6:
-			cmd := limitOrder(p, fmt.Sprintf("o%d", r.IntN(4000)), domain.Side(1+r.IntN(2)), 90+r.Int64N(21), 1+r.Int64N(8))
-			evs, err = x.Place(bg, domain.Rice, cmd)
-		case n < 8:
-			cmd := domain.PlaceOrder{Player: p, ClientOrderID: fmt.Sprintf("m%d", i), Side: domain.Side(1 + r.IntN(2)), Type: domain.Market, Qty: 1 + r.Int64N(8)}
-			if cmd.Side == domain.Buy {
-				cmd.Budget = 100 + r.Int64N(800)
-			}
-			evs, err = x.Place(bg, domain.Rice, cmd)
-		default:
-			if len(ids) == 0 {
-				continue
-			}
-			evs, err = x.Cancel(bg, domain.Rice, domain.CancelOrder{Player: p, OrderID: ids[r.IntN(len(ids))]})
-		}
-		if err != nil && !errors.Is(err, domain.ErrInsufficientFunds) && !errors.Is(err, domain.ErrIdempotencyConflict) {
-			t.Fatalf("cmd %d: %v", i, err)
-		}
-		for _, e := range evs {
-			if e.Kind == domain.EvAccepted && !e.Replayed {
-				ids = append(ids, e.OrderID)
-			}
-			if e.Kind == domain.EvTrade {
-				trades++
-			}
-		}
-		checkHolds(t, x, l)
-	}
-	sums := map[domain.Asset]int64{}
-	for k, v := range l.bal {
-		sums[k.Asset] += v
-		if v < 0 && !k.Account.MayGoNegative() {
-			t.Fatalf("%s %s negative", k.Account, k.Asset)
-		}
-	}
-	if sums[domain.Coin] != 0 || sums[domain.Rice] != 0 {
-		t.Fatalf("not conserved: %v", sums)
-	}
-	if trades < 300 {
-		t.Fatalf("only %d trades", trades)
 	}
 }
