@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"strings"
 	"testing"
 )
 
@@ -104,6 +105,52 @@ func TestKindRules(t *testing.T) {
 		if !c.ok && !errors.Is(err, ErrInvalidEntry) {
 			t.Errorf("%s: want ErrInvalidEntry, got %v", c.name, err)
 		}
+	}
+}
+
+// TestTradeChecksIsolated holds entries that exactly one trade check
+// rejects, so removing that check makes the case pass. The "player and hold
+// only" and "no good" checks have no such entry: the port check and the
+// per-player direction check already reject everything they would, so they
+// stay as clearer error messages.
+func TestTradeChecksIsolated(t *testing.T) {
+	cases := []struct {
+		name, msg string
+		e         JournalEntry
+	}{
+		{"two goods, one direction each", "exactly one good", entry(EntryTrade,
+			Posting{asha, Coin, -5}, Posting{ravi, Coin, 5},
+			Posting{ravi, Rice, -1}, Posting{asha, Rice, 1},
+			Posting{ravi, Salt, -1}, Posting{asha, Salt, 1})},
+		{"pays from hold, refunded to spendable", "cannot both pay and receive", entry(EntryTrade,
+			Posting{ashaHold, Coin, -3}, Posting{asha, Coin, 10}, Posting{ravi, Coin, -7},
+			Posting{asha, Rice, -1}, Posting{ravi, Rice, 1})},
+		{"three owners", "exactly two players", entry(EntryTrade,
+			Posting{asha, Coin, -6}, Posting{ravi, Coin, 3}, Posting{meera, Coin, 3},
+			Posting{ravi, Rice, -1}, Posting{meera, Rice, -1}, Posting{asha, Rice, 2})},
+		{"holds credited", "credits player accounts only", entry(EntryTrade,
+			Posting{asha, Coin, -5}, Posting{raviHold, Coin, 5},
+			Posting{ravi, Rice, -1}, Posting{asha, Rice, 1})},
+	}
+	for _, c := range cases {
+		err := c.e.Validate()
+		if !errors.Is(err, ErrInvalidEntry) || !strings.Contains(err.Error(), c.msg) {
+			t.Errorf("%s: want %q, got %v", c.name, c.msg, err)
+		}
+	}
+}
+
+func TestDeltas(t *testing.T) {
+	d, err := tr(t, "k", EntryMint, Mint, asha, Rice, 3).Deltas()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Delta{{BalanceKey{asha, Rice}, 3, false}, {BalanceKey{Mint, Rice}, -3, true}}
+	if fmt.Sprint(d) != fmt.Sprint(want) {
+		t.Fatalf("got %v, want %v", d, want)
+	}
+	if _, err := entry(EntryMint, Posting{asha, Rice, 1}).Deltas(); err == nil {
+		t.Fatal("invalid entry produced deltas")
 	}
 }
 
