@@ -1,0 +1,18 @@
+# secrets
+.env
+.env.*
+
+# go
+/bin/
+*.test
+*.out
+coverage.*
+
+# node
+node_modules/
+client/dist/
+
+# editors / os
+.DS_Store
+.idea/
+.vscode/

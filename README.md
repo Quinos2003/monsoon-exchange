@@ -1,0 +1,118 @@
+# Monsoon Exchange
+
+A persistent online trading world set on a fictional monsoon coast. Players run caravans and ships between port cities, trade goods on each port's live order-book exchange, and form guilds that fight for control of the ports. Caravans move in real time and can be raided on the way. Monsoon seasons shift sea routes, travel times and prices.
+
+This README is the spec. Code follows it; when they disagree, fix one of them in the same PR.
+
+## The world
+
+The coast has a handful of ports. Each one produces some goods cheaply and wants others badly.
+
+| Port | Character | Cheap here | Wanted here |
+|---|---|---|---|
+| Kaveri Reach | river delta, rice terraces | rice, jute | iron, salt |
+| Saltmere | tidal salt flats | salt, dried fish | timber, cloth |
+| Ambergate | hill-forest timber town | timber, pepper | rice, salt |
+| Tamraghat | copper and iron foundries | iron, copper | pepper, cloth |
+| Indrasar | weaving capital, guild seat | cloth, indigo | jute, copper |
+
+Goods are fungible units (`RICE`, `SALT`, `IRON`, ...). Coins (`COIN`) are the currency. All quantities and prices are integers: coins are stored in minor units (1 coin = 100 paise-like "cowries"), goods in whole units.
+
+## Gameplay
+
+- **Trade.** Every port runs its own exchange: one order book per good, quoted in coins. Players post limit orders or take liquidity with market orders. Trades settle instantly against the player's account at that port.
+- **Haul.** Goods and coins sit at a port. To sell rice in Ambergate you must carry it there: load a caravan (land) or ship (sea), pick a route and depart. The caravan moves across the map in real time.
+- **Raid.** Caravans on the road are visible to nearby players. A raider who catches a caravan can attack; the server decides hits and outcomes. Lost cargo moves to the raider through the ledger, like any other transfer. Escorts (hired or guild members) travel alongside to defend.
+- **Guilds.** Players form guilds with a shared treasury. Guilds contest ports; the controlling guild sets a trade tax (capped) on that port's exchange and collects it.
+- **Seasons.** The monsoon cycles through dry, pre-monsoon, monsoon and retreat. Sea lanes close or open, land routes flood, and production shifts, which moves prices.
+
+## Architecture
+
+Go services in a hexagonal layout, a TypeScript + PixiJS browser client, Postgres for durable state.
+
+```
+            browser (TS + PixiJS)
+                    |  WebSocket, JSON
+                 gateway ----------------+
+                 /     \                 |
+          exchange      world (zones)    |
+       (1 engine/port)  20 Hz tick       |
+                 \     /                 |
+                  ledger  <--------------+
+                    |
+                Postgres         orchestration (Temporal, later)
+```
+
+| Component | Role |
+|---|---|
+| gateway | WebSocket endpoint for the client. Authenticates the session, routes commands to exchange/ledger/world, fans out market data and world updates. |
+| exchange | One matching engine per port. Single-threaded, deterministic, price-time priority. Every accepted command and every resulting event goes to an append-only event log; replaying the log rebuilds the book exactly. |
+| ledger | Double-entry accounts for coins and every good, per player per port. Every trade, haul, raid and tax is one balanced journal entry. Every transfer carries an idempotency key. A reconciliation check proves the books balance. |
+| world | Zone servers running a 20 Hz authoritative tick. Interest management (players only receive entities near them). Caravans hand off between zones as they cross boundaries. |
+| orchestration | Long-running flows: voyages, guild wars, season changes. Temporal, added in a later phase. |
+| storage | Postgres for ledger journal, balances and engine snapshots. Redis later for presence and pub/sub. |
+| client | TypeScript + PixiJS. Original art, simple shapes are fine. |
+
+### Code layout
+
+```
+cmd/                      composition roots (wire adapters into services)
+internal/core/domain      entities and rules, no I/O
+internal/core/ports       interfaces the core needs or offers
+internal/core/service     use cases built on domain + ports
+internal/adapters/inbound   WebSocket gateway, bots
+internal/adapters/outbound  Postgres, in-memory stores, event log
+client/                   TypeScript + PixiJS client
+```
+
+The core imports only the standard library and itself. An architecture test enforces this.
+
+## Invariants
+
+These hold at all times. Tests assert them; reconciliation checks them in production.
+
+1. **The ledger balances.** For every asset, the sum of all postings in every journal entry is zero, so the sum of all account balances per asset is zero.
+2. **No negative balances** on player accounts. A transfer that would overdraw any player account is rejected whole. Only system accounts (mint, market maker seed, sinks) may go negative, and they are flagged as such.
+3. **Entries are atomic.** A journal entry applies all of its postings or none.
+4. **Idempotent transfers.** Posting a journal entry twice with the same idempotency key has the same effect as posting it once and returns the original result. Reusing a key with a different payload is an error.
+5. **Idempotent orders.** Orders carry a client order id; resubmitting the same id returns the original acknowledgement and does not create a second order.
+6. **Deterministic matching.** Given the same sequence of commands, an engine produces the same sequence of events, byte for byte. No wall-clock reads, map iteration order or randomness inside the engine.
+7. **Price-time priority.** Better price fills first; at the same price, the earlier order fills first.
+8. **Reserved funds.** A resting buy order reserves its coins and a resting sell order reserves its goods in a hold account. Cancels and fills release holds through the ledger, so open orders can never be over-committed.
+9. **Integer money.** No floats for prices, quantities or balances anywhere in the system.
+10. **Conservation of goods.** Goods are only created by production (mint) and destroyed by consumption (sink). Hauling and raiding move them.
+
+## Phases
+
+| Phase | Scope |
+|---|---|
+| P1 | One port. Exchange + ledger + inventory. Liquidity bots. WebSocket gateway. Minimal client: order book, place order, balances. Postgres persistence. |
+| P2 | Multiple ports. Real-time caravans across zones with handoff. World map in the client. |
+| P3 | Raids with authoritative movement and hit detection. Escorts. |
+| P4 | Guilds, port control and taxes, monsoon seasons (Temporal). Public deploy. |
+
+## Hosting (P4 target)
+
+| Piece | Where | Approx. cost / month |
+|---|---|---|
+| Game servers (gateway, exchange, world) | Fly.io, Mumbai (`bom`) | ₹800 to ₹1,300 |
+| Postgres | Neon | ₹0 to ₹400 |
+| Client | Cloudflare Pages | ₹0 |
+| Domain | any registrar | ₹70 to ₹100 |
+| **Total** | | **₹1,200 to ₹1,800** |
+
+## Local development
+
+```
+go test -race ./...          # unit + property tests
+go run ./cmd/monsoon         # in-memory server on :8080
+cd client && npm install && npm run dev
+```
+
+Postgres integration tests use a local container bound to `127.0.0.1`; see `internal/adapters/outbound/postgres`.
+
+Secrets live only in a gitignored `.env`.
+
+## License
+
+MIT
