@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 )
@@ -55,40 +56,57 @@ var knownKinds = map[string]bool{EntryMint: true, EntryTrade: true, EntryHold: t
 // MaxPostings caps the size of a single entry.
 const MaxPostings = 64
 
+// parsed is a posting with its account already parsed.
+type parsed struct {
+	Posting
+	acct Account
+}
+
 // Validate checks that the entry is well formed, touches each balance at most
-// once, balances per asset, and respects its kind's account rules. The verdict
-// does not depend on posting order.
+// once, balances per asset, and respects its kind's shape. The verdict does
+// not depend on posting order.
 func (e JournalEntry) Validate() error {
+	_, err := e.validate()
+	return err
+}
+
+func (e JournalEntry) validate() ([]parsed, error) {
 	if e.IdempotencyKey == "" || len(e.IdempotencyKey) > 200 {
-		return fmt.Errorf("%w: idempotency key must be 1-200 bytes", ErrInvalidEntry)
+		return nil, fmt.Errorf("%w: idempotency key must be 1-200 bytes", ErrInvalidEntry)
 	}
 	if !knownKinds[e.Kind] {
-		return fmt.Errorf("%w: unknown kind %q", ErrInvalidEntry, e.Kind)
+		return nil, fmt.Errorf("%w: unknown kind %q", ErrInvalidEntry, e.Kind)
 	}
 	if len(e.Postings) < 2 || len(e.Postings) > MaxPostings {
-		return fmt.Errorf("%w: needs 2-%d postings, got %d", ErrInvalidEntry, MaxPostings, len(e.Postings))
+		return nil, fmt.Errorf("%w: needs 2-%d postings, got %d", ErrInvalidEntry, MaxPostings, len(e.Postings))
 	}
+	ps := make([]parsed, 0, len(e.Postings))
 	seen := make(map[BalanceKey]bool, len(e.Postings))
 	for _, p := range e.sorted() {
-		if err := p.Account.Validate(); err != nil {
-			return err
+		acct, err := ParseAccount(p.Account)
+		if err != nil {
+			return nil, err
 		}
 		if err := p.Asset.Validate(); err != nil {
-			return err
+			return nil, err
 		}
 		if p.Amount == 0 || p.Amount == math.MinInt64 {
-			return fmt.Errorf("%w: amount %d to %s is not allowed", ErrInvalidEntry, p.Amount, p.Account)
+			return nil, fmt.Errorf("%w: amount %d to %s is not allowed", ErrInvalidEntry, p.Amount, p.Account)
 		}
 		k := BalanceKey{p.Account, p.Asset}
 		if seen[k] {
-			return fmt.Errorf("%w: %s %s posted more than once", ErrInvalidEntry, p.Account, p.Asset)
+			return nil, fmt.Errorf("%w: %s %s posted more than once", ErrInvalidEntry, p.Account, p.Asset)
 		}
 		seen[k] = true
+		ps = append(ps, parsed{p, acct})
 	}
 	if err := e.checkBalanced(); err != nil {
-		return err
+		return nil, err
 	}
-	return e.checkKind()
+	if err := e.checkKind(ps); err != nil {
+		return nil, err
+	}
+	return ps, nil
 }
 
 // checkBalanced sums credits and debits per asset separately. Each partial
@@ -96,7 +114,7 @@ func (e JournalEntry) Validate() error {
 func (e JournalEntry) checkBalanced() error {
 	type sums struct{ in, out int64 }
 	per := map[Asset]*sums{}
-	for _, p := range e.Postings {
+	for _, p := range e.sorted() {
 		s := per[p.Asset]
 		if s == nil {
 			s = &sums{}
@@ -119,66 +137,112 @@ func (e JournalEntry) checkBalanced() error {
 	sort.Slice(assets, func(i, j int) bool { return assets[i] < assets[j] })
 	for _, a := range assets {
 		if s := per[a]; s.in+s.out != 0 {
-			return fmt.Errorf("%w: %s credits %d, debits %d", ErrUnbalancedEntry, a, s.in, -s.out)
+			return fmt.Errorf("%w: %s credits %d, debits %d", ErrUnbalancedEntry, a, s.in, s.out)
 		}
 	}
 	return nil
 }
 
-// checkKind enforces which accounts each kind may touch:
+// checkKind enforces each kind's shape:
 //
 //   - mint: debits only system accounts, credits only player accounts.
-//   - trade: player and hold accounts of one port; credits only player
-//     accounts (fills are paid from holds or spendable balances).
+//   - trade: see checkTrade.
 //   - hold: one player's spendable account to the same player's hold
 //     account at the same port.
 //   - release: the reverse of hold.
-func (e JournalEntry) checkKind() error {
-	bad := func(p Posting, why string) error {
-		return fmt.Errorf("%w: %s entry cannot %s %s: %s", ErrInvalidEntry, e.Kind, verb(p), p.Account, why)
+func (e JournalEntry) checkKind(ps []parsed) error {
+	bad := func(p parsed, why string) error {
+		return fmt.Errorf("%w: %s entry cannot %s %s: %s", ErrInvalidEntry, e.Kind, verb(p.Posting), p.Account, why)
 	}
-	ps := e.sorted()
 	switch e.Kind {
 	case EntryMint:
 		for _, p := range ps {
-			if p.Amount < 0 && p.Account.Kind() != KindSystem {
+			if p.Amount < 0 && p.acct.Kind != KindSystem {
 				return bad(p, "only system accounts fund a mint")
 			}
-			if p.Amount > 0 && p.Account.Kind() != KindPlayer {
+			if p.Amount > 0 && p.acct.Kind != KindPlayer {
 				return bad(p, "mints credit player accounts only")
 			}
 		}
 	case EntryTrade:
-		port := ps[0].Account.Port()
-		for _, p := range ps {
-			k := p.Account.Kind()
-			if k != KindPlayer && k != KindHold {
-				return bad(p, "trades touch player and hold accounts only")
-			}
-			if p.Account.Port() != port {
-				return bad(p, "trades settle within one port")
-			}
-			if p.Amount > 0 && k != KindPlayer {
-				return bad(p, "trades credit player accounts only")
-			}
-		}
+		return e.checkTrade(ps)
 	case EntryHold, EntryRelease:
 		from, to := KindPlayer, KindHold
 		if e.Kind == EntryRelease {
 			from, to = KindHold, KindPlayer
 		}
-		port, owner := ps[0].Account.Port(), ps[0].Account.Owner()
 		for _, p := range ps {
 			want := to
 			if p.Amount < 0 {
 				want = from
 			}
-			if p.Account.Kind() != want {
+			if p.acct.Kind != want {
 				return bad(p, "wrong account kind")
 			}
-			if p.Account.Port() != port || p.Account.Owner() != owner {
+			if p.acct.Port != ps[0].acct.Port || p.acct.Owner != ps[0].acct.Owner {
 				return bad(p, "holds stay with one player at one port")
 			}
+		}
+	}
+	return nil
+}
+
+// checkTrade requires the shape of one fill: exactly two players at one
+// port swap coin for exactly one good. Each player only pays out of their own
+// spendable or hold account, only receives into their spendable account,
+// and pays one asset while receiving the other.
+func (e JournalEntry) checkTrade(ps []parsed) error {
+	fail := func(why string) error { return fmt.Errorf("%w: trade %s", ErrInvalidEntry, why) }
+	port := ps[0].acct.Port
+	var owners []string
+	var good Asset
+	for _, p := range ps {
+		if p.acct.Kind != KindPlayer && p.acct.Kind != KindHold {
+			return fail("touches only player and hold accounts")
+		}
+		if p.acct.Port != port {
+			return fail("settles within one port")
+		}
+		if p.Amount > 0 && p.acct.Kind != KindPlayer {
+			return fail("credits player accounts only")
+		}
+		if p.Asset != Coin {
+			if good != "" && good != p.Asset {
+				return fail("swaps coin for exactly one good")
+			}
+			good = p.Asset
+		}
+		if !slices.Contains(owners, p.acct.Owner) {
+			owners = append(owners, p.acct.Owner)
+		}
+	}
+	if good == "" {
+		return fail("swaps coin for exactly one good")
+	}
+	if len(owners) != 2 {
+		return fail("is between exactly two players")
+	}
+	for _, o := range owners {
+		var coinSign, goodSign int
+		for _, p := range ps {
+			if p.acct.Owner != o {
+				continue
+			}
+			sign := 1
+			if p.Amount < 0 {
+				sign = -1
+			}
+			dst := &coinSign
+			if p.Asset != Coin {
+				dst = &goodSign
+			}
+			if *dst != 0 && *dst != sign {
+				return fail("cannot both pay and receive one asset for one player")
+			}
+			*dst = sign
+		}
+		if coinSign == 0 || goodSign == 0 || coinSign == goodSign {
+			return fail("must have each player pay one asset and receive the other")
 		}
 	}
 	return nil
@@ -207,7 +271,8 @@ func (e JournalEntry) sorted() []Posting {
 // Fingerprint is a canonical hash of the entry's kind and postings, used to
 // tell an honest retry from a reused idempotency key. Every field is length
 // prefixed, so no choice of strings can make two different payloads encode
-// the same. Posting order does not matter.
+// the same; the posting count is redundant with that but kept as a framing
+// check. Posting order does not matter.
 func (e JournalEntry) Fingerprint() string {
 	var b []byte
 	field := func(s string) {
@@ -258,19 +323,20 @@ func (e JournalEntry) Keys() []BalanceKey {
 // count as zero). Only the final balances are checked: an entry is rejected
 // if any account that may not go negative would end negative.
 func (e JournalEntry) Apply(current map[BalanceKey]int64) (map[BalanceKey]int64, error) {
-	if err := e.Validate(); err != nil {
+	ps, err := e.validate()
+	if err != nil {
 		return nil, err
 	}
-	// Validate guarantees one posting per key, so each balance gets exactly
+	// validate guarantees one posting per key, so each balance gets exactly
 	// one addition and the result is order independent.
-	next := make(map[BalanceKey]int64, len(e.Postings))
-	for _, p := range e.sorted() {
+	next := make(map[BalanceKey]int64, len(ps))
+	for _, p := range ps {
 		k := BalanceKey{p.Account, p.Asset}
 		v, ok := addChecked(current[k], p.Amount)
 		if !ok {
 			return nil, fmt.Errorf("%w: balance overflow on %s %s", ErrInvalidEntry, k.Account, k.Asset)
 		}
-		if v < 0 && !k.Account.MayGoNegative() {
+		if v < 0 && !p.acct.MayGoNegative() {
 			return nil, fmt.Errorf("%w: %s would hold %d %s", ErrInsufficientFunds, k.Account, v, k.Asset)
 		}
 		next[k] = v
@@ -300,4 +366,40 @@ func Transfer(key, kind string, from, to AccountID, asset Asset, amount int64) (
 			{Account: to, Asset: asset, Amount: amount},
 		},
 	}, nil
+}
+
+// Fill describes one match: buyer pays Coin cowries to seller for Qty units
+// of Good at Port. The From*Hold flags say whether each side pays out of its
+// order reservation or its spendable balance.
+type Fill struct {
+	Port           string
+	Buyer, Seller  string
+	Good           Asset
+	Qty, Coin      int64
+	BuyerFromHold  bool
+	SellerFromHold bool
+}
+
+// Entry builds the four-posting trade entry for f.
+func (f Fill) Entry(key string) (JournalEntry, error) {
+	if f.Qty <= 0 || f.Coin <= 0 {
+		return JournalEntry{}, fmt.Errorf("%w: fill needs positive qty and coin, got %d and %d", ErrInvalidEntry, f.Qty, f.Coin)
+	}
+	src := func(owner string, hold bool) AccountID {
+		if hold {
+			return HoldAccount(f.Port, owner)
+		}
+		return PlayerAccount(f.Port, owner)
+	}
+	e := JournalEntry{
+		IdempotencyKey: key,
+		Kind:           EntryTrade,
+		Postings: []Posting{
+			{Account: src(f.Buyer, f.BuyerFromHold), Asset: Coin, Amount: -f.Coin},
+			{Account: PlayerAccount(f.Port, f.Seller), Asset: Coin, Amount: f.Coin},
+			{Account: src(f.Seller, f.SellerFromHold), Asset: f.Good, Amount: -f.Qty},
+			{Account: PlayerAccount(f.Port, f.Buyer), Asset: f.Good, Amount: f.Qty},
+		},
+	}
+	return e, e.Validate()
 }
