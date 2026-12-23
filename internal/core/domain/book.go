@@ -15,12 +15,20 @@ type Book struct {
 
 	bids, asks []*level // best first: bids descending, asks ascending
 	byID       map[uint64]*resting
-	accepted   map[clientKey]Event // first Accepted event per client order
-	nextOrder  uint64
-	nextSeq    uint64
+	// accepted remembers each client order's command and first Accepted
+	// event for idempotency. It grows by one entry per order; trading
+	// rounds are bounded and the book is reset at round end.
+	accepted  map[clientKey]acceptedOrder
+	nextOrder uint64
+	nextSeq   uint64
 }
 
 type clientKey struct{ player, clientOrderID string }
+
+type acceptedOrder struct {
+	cmd   PlaceOrder
+	event Event
+}
 
 type level struct {
 	price  int64
@@ -36,14 +44,20 @@ type resting struct {
 	remaining int64
 }
 
-// NewBook returns an empty book.
-func NewBook(port string, good Asset) *Book {
+// NewBook returns an empty book for a good (not COIN) at port.
+func NewBook(port string, good Asset) (*Book, error) {
+	if !ValidName(port) {
+		return nil, fmt.Errorf("%w: port %q", ErrInvalidOrder, port)
+	}
+	if err := good.Validate(); err != nil || good == Coin {
+		return nil, fmt.Errorf("%w: no market for %q", ErrInvalidOrder, good)
+	}
 	return &Book{
 		Port:     port,
 		Good:     good,
 		byID:     map[uint64]*resting{},
-		accepted: map[clientKey]Event{},
-	}
+		accepted: map[clientKey]acceptedOrder{},
+	}, nil
 }
 
 func (b *Book) emit(out []Event, e Event) []Event {
@@ -52,26 +66,33 @@ func (b *Book) emit(out []Event, e Event) []Event {
 	return append(out, e)
 }
 
-// Place runs a PlaceOrder command and returns the resulting events. A
-// repeated ClientOrderID for the same player returns the original Accepted
-// event with Replayed set and changes nothing. Rejected commands do not
-// consume their ClientOrderID.
+// Place runs a PlaceOrder command and returns the resulting events.
+//
+// Repeating an accepted (Player, ClientOrderID) with the identical command
+// returns the original Accepted event with Replayed set and changes nothing.
+// Replayed events are acknowledgements for the caller only: adapters must
+// not publish or persist them again. Repeating it with a different command
+// is rejected with RejectReuse and consumes no sequence number. Rejected
+// commands do not consume their ClientOrderID.
 func (b *Book) Place(cmd PlaceOrder) []Event {
 	if prev, ok := b.accepted[clientKey{cmd.Player, cmd.ClientOrderID}]; ok {
-		prev.Replayed = true
-		return []Event{prev}
+		if prev.cmd != cmd {
+			return []Event{cmd.rejection(RejectReuse)}
+		}
+		e := prev.event
+		e.Replayed = true
+		return []Event{e}
 	}
 	var out []Event
-	if err := cmd.Validate(); err != nil {
-		return b.emit(out, Event{Kind: EvRejected, Player: cmd.Player, ClientOrderID: cmd.ClientOrderID,
-			Side: cmd.Side, Type: cmd.Type, Price: cmd.Price, Qty: cmd.Qty, Reason: err.Error()})
+	if code := cmd.Check(); code != "" {
+		return b.emit(out, cmd.rejection(code))
 	}
 	b.nextOrder++
 	taker := &resting{id: b.nextOrder, player: cmd.Player, coid: cmd.ClientOrderID,
 		side: cmd.Side, price: cmd.Price, remaining: cmd.Qty}
 	out = b.emit(out, Event{Kind: EvAccepted, OrderID: taker.id, Player: cmd.Player,
 		ClientOrderID: cmd.ClientOrderID, Side: cmd.Side, Type: cmd.Type, Price: cmd.Price, Qty: cmd.Qty})
-	b.accepted[clientKey{cmd.Player, cmd.ClientOrderID}] = out[0]
+	b.accepted[clientKey{cmd.Player, cmd.ClientOrderID}] = acceptedOrder{cmd: cmd, event: out[0]}
 
 	budget := cmd.Budget
 	out = b.match(out, taker, cmd.Type, &budget)
@@ -122,6 +143,11 @@ func (b *Book) match(out []Event, taker *resting, typ OrderType, budget *int64) 
 		}
 		lvl := (*opp)[0]
 		maker := lvl.orders[0]
+		// A market buy that cannot afford one unit stops before touching
+		// anything, including its owner's resting orders.
+		if typ == Market && taker.side == Buy && *budget/lvl.price == 0 {
+			break
+		}
 		if maker.player == taker.player {
 			out = b.emit(out, Event{Kind: EvCancelled, OrderID: maker.id, Player: maker.player,
 				ClientOrderID: maker.coid, Side: maker.side, Type: Limit, Price: maker.price,
@@ -132,9 +158,6 @@ func (b *Book) match(out []Event, taker *resting, typ OrderType, budget *int64) 
 		qty := min(taker.remaining, maker.remaining)
 		if typ == Market && taker.side == Buy {
 			qty = min(qty, *budget/lvl.price)
-			if qty == 0 {
-				break
-			}
 			*budget -= qty * lvl.price
 		}
 		out = b.emit(out, Event{Kind: EvTrade, OrderID: taker.id, Player: taker.player,
@@ -198,12 +221,18 @@ func (b *Book) remove(o *resting) {
 	lvl := (*levels)[i]
 	for j, r := range lvl.orders {
 		if r == o {
-			lvl.orders = append(lvl.orders[:j], lvl.orders[j+1:]...)
+			n := len(lvl.orders)
+			copy(lvl.orders[j:], lvl.orders[j+1:])
+			lvl.orders[n-1] = nil // drop the reference so it can be collected
+			lvl.orders = lvl.orders[:n-1]
 			break
 		}
 	}
 	if len(lvl.orders) == 0 {
-		*levels = append((*levels)[:i], (*levels)[i+1:]...)
+		n := len(*levels)
+		copy((*levels)[i:], (*levels)[i+1:])
+		(*levels)[n-1] = nil
+		*levels = (*levels)[:n-1]
 	}
 	delete(b.byID, o.id)
 }
