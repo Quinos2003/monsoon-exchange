@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
@@ -14,10 +15,19 @@ var (
 	// ErrUnknownGood rejects commands for goods without a book.
 	ErrUnknownGood = errors.New("no market for good")
 	// ErrHalted means a settlement failed after the engine had matched, so
-	// engine and ledger may disagree. The exchange refuses further commands
-	// until an operator reconciles and restarts it.
+	// engine and ledger may disagree. The exchange refuses further commands;
+	// restarting it returns every hold to its owner.
 	ErrHalted = errors.New("exchange halted")
+	// ErrUnexpectedReplay means the ledger already had an entry under a key
+	// this epoch should be using for the first time. Keys are scoped by
+	// epoch and no recovery replays exist, so this is a bug or a second
+	// process on the port; it is never treated as success.
+	ErrUnexpectedReplay = errors.New("ledger replayed an entry the exchange expected to be new")
 )
+
+// settleAttempts bounds retries of a ledger post that failed with a
+// transient error. Keys are unique per epoch, so retrying is safe.
+const settleAttempts = 5
 
 // reservation is the part of a player's hold account that backs one order.
 // Holds are per player, so the exchange tracks them per order.
@@ -36,10 +46,18 @@ type reservation struct {
 // spendable account into their hold account. Fills pay from both sides'
 // holds. When an order stops resting, or rests at a lower cost than was
 // reserved (price improvement), the excess is released back.
+//
+// Lifetime: an Exchange owns its port for one epoch, taken from an
+// EpochStore that allows one live exchange per port. Every ledger key is
+// scoped by the epoch through the actor exchange:<port>:<epoch>. Orders do
+// not survive a restart: Open returns every hold at the port to its owner
+// before opening empty books.
 type Exchange struct {
 	port   string
+	epoch  int64
 	actor  string
 	ledger ports.Ledger
+	lease  ports.EpochLease
 
 	mu       sync.Mutex
 	books    map[domain.Asset]*domain.Book
@@ -52,27 +70,92 @@ type orderRef struct {
 	id   uint64
 }
 
-// NewExchange opens a book for each good at port.
-func NewExchange(port string, ledger ports.Ledger, goods []domain.Asset) (*Exchange, error) {
-	x := &Exchange{
-		port:     port,
-		actor:    "exchange:" + port,
-		ledger:   ledger,
-		books:    map[domain.Asset]*domain.Book{},
-		reserved: map[orderRef]*reservation{},
-	}
+// Open takes a new epoch for port, releases every hold left at the port
+// and opens an empty book for each good.
+func Open(ctx context.Context, port string, ledger ports.Ledger, epochs ports.EpochStore, goods []domain.Asset) (*Exchange, error) {
+	books := map[domain.Asset]*domain.Book{}
 	for _, g := range goods {
 		b, err := domain.NewBook(port, g)
 		if err != nil {
 			return nil, err
 		}
-		x.books[g] = b
+		books[g] = b
+	}
+	lease, err := epochs.Acquire(ctx, port)
+	if err != nil {
+		return nil, err
+	}
+	x := &Exchange{
+		port:     port,
+		epoch:    lease.Epoch,
+		actor:    fmt.Sprintf("exchange:%s:%d", port, lease.Epoch),
+		ledger:   ledger,
+		lease:    lease,
+		books:    books,
+		reserved: map[orderRef]*reservation{},
+	}
+	if err := x.releaseAllHolds(ctx); err != nil {
+		lease.Release()
+		return nil, fmt.Errorf("release holds at %s: %w", port, err)
 	}
 	return x, nil
 }
 
+// Close gives up the port. Open orders are abandoned; the next Open returns
+// their holds.
+func (x *Exchange) Close() { x.lease.Release() }
+
 // Port returns the port this exchange serves.
 func (x *Exchange) Port() string { return x.port }
+
+// Epoch returns this exchange's epoch.
+func (x *Exchange) Epoch() int64 { return x.epoch }
+
+func (x *Exchange) releaseAllHolds(ctx context.Context) error {
+	holds, err := x.ledger.Holds(ctx, x.port)
+	if err != nil {
+		return err
+	}
+	keys := make([]domain.BalanceKey, 0, len(holds))
+	for k := range holds {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].Account != keys[j].Account {
+			return keys[i].Account < keys[j].Account
+		}
+		return keys[i].Asset < keys[j].Asset
+	})
+	for _, k := range keys {
+		owner := k.Account.Owner()
+		e, err := domain.Transfer(fmt.Sprintf("release-all:%s:%s", owner, k.Asset), domain.EntryRelease,
+			k.Account, domain.PlayerAccount(x.port, owner), k.Asset, holds[k])
+		if err != nil {
+			return err
+		}
+		if err := x.post(ctx, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// post writes e, retrying transient failures, and treats a replay as an
+// error: every key this exchange writes must be new.
+func (x *Exchange) post(ctx context.Context, e domain.JournalEntry) error {
+	var err error
+	for range settleAttempts {
+		var r domain.Receipt
+		r, err = x.ledger.Post(ctx, x.actor, e)
+		if err == nil && r.Replayed {
+			return fmt.Errorf("%w: %s", ErrUnexpectedReplay, e.IdempotencyKey)
+		}
+		if !errors.Is(err, ports.ErrRetryable) && !errors.Is(err, ErrContention) {
+			return err
+		}
+	}
+	return err
+}
 
 func (x *Exchange) book(good domain.Asset) (*domain.Book, error) {
 	if x.halted != nil {
@@ -86,22 +169,26 @@ func (x *Exchange) book(good domain.Asset) (*domain.Book, error) {
 }
 
 // Place reserves funds for cmd, runs it through good's book and settles the
-// resulting trades. A repeated ClientOrderID replays both the reservation
-// and the engine acknowledgement, so nothing moves twice; Replayed events
-// are acknowledgements for the caller and must not be published. If the
-// reservation fails (for example ErrInsufficientFunds, or
-// ErrIdempotencyConflict for a reused id with a different cost) the engine
-// never sees the command. Only qty*price actually traded moves to sellers;
-// the rest of a reservation is released.
+// resulting trades. Only qty*price actually traded moves to sellers; the
+// rest of a reservation is released.
+//
+// A resubmitted ClientOrderID goes straight to the engine, which replays
+// the original acknowledgement or rejects a different command; nothing is
+// reserved twice. Replayed events are for the caller only and must not be
+// published. If the reservation fails for lack of funds the result is an
+// unsequenced Rejected event with reason insufficient-funds and the engine
+// never sees the command. Ledger work is not cancellable by ctx once begun.
 func (x *Exchange) Place(ctx context.Context, good domain.Asset, cmd domain.PlaceOrder) ([]domain.Event, error) {
+	ctx = context.WithoutCancel(ctx)
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	b, err := x.book(good)
 	if err != nil {
 		return nil, err
 	}
-	if err := cmd.Validate(); err != nil {
-		return b.Place(cmd), nil // the engine records the rejection
+	resubmit := b.Accepted(cmd.Player, cmd.ClientOrderID)
+	if resubmit || cmd.Validate() != nil {
+		return b.Place(cmd), nil // replay, reuse rejection or validation rejection
 	}
 	asset, amount := good, cmd.Qty
 	if cmd.Side == domain.Buy {
@@ -110,29 +197,28 @@ func (x *Exchange) Place(ctx context.Context, good domain.Asset, cmd domain.Plac
 			amount = cmd.Price * cmd.Qty
 		}
 	}
-	key := fmt.Sprintf("reserve:%s:%s:%s", good, cmd.Player, cmd.ClientOrderID)
-	hold, err := domain.Transfer(key, domain.EntryHold, domain.PlayerAccount(x.port, cmd.Player),
-		domain.HoldAccount(x.port, cmd.Player), asset, amount)
+	hold, err := domain.Transfer(fmt.Sprintf("reserve:%s:%s:%s", good, cmd.Player, cmd.ClientOrderID),
+		domain.EntryHold, domain.PlayerAccount(x.port, cmd.Player), domain.HoldAccount(x.port, cmd.Player), asset, amount)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := x.ledger.Post(ctx, x.actor, hold); err != nil {
+	if err := x.post(ctx, hold); err != nil {
+		if errors.Is(err, domain.ErrInsufficientFunds) {
+			return []domain.Event{cmd.Rejection(domain.RejectFunds)}, nil
+		}
 		return nil, err
 	}
 	evs := b.Place(cmd)
-	if len(evs) == 1 && (evs[0].Replayed || evs[0].Reason == domain.RejectReuse) {
-		// Replay, or a reused id whose different command happened to cost
-		// the same: the reservation replayed too, so nothing to settle.
-		return evs, nil
+	if evs[0].Kind != domain.EvAccepted {
+		return evs, x.halt(fmt.Errorf("engine refused a validated new order: %v", evs[0]))
 	}
-	if evs[0].Kind == domain.EvAccepted {
-		x.reserved[orderRef{good, evs[0].OrderID}] = &reservation{player: cmd.Player, asset: asset, amount: amount}
-	}
+	x.reserved[orderRef{good, evs[0].OrderID}] = &reservation{player: cmd.Player, asset: asset, amount: amount}
 	return evs, x.settle(ctx, good, b, evs)
 }
 
 // Cancel cancels a resting order and releases its reservation.
 func (x *Exchange) Cancel(ctx context.Context, good domain.Asset, cmd domain.CancelOrder) ([]domain.Event, error) {
+	ctx = context.WithoutCancel(ctx)
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	b, err := x.book(good)
@@ -192,8 +278,7 @@ func (x *Exchange) settleTrade(ctx context.Context, good domain.Asset, e domain.
 	if err != nil {
 		return err
 	}
-	_, err = x.ledger.Post(ctx, x.actor, fill)
-	return err
+	return x.post(ctx, fill)
 }
 
 func (x *Exchange) consume(good domain.Asset, id uint64, amount int64) error {
@@ -206,7 +291,7 @@ func (x *Exchange) consume(good domain.Asset, id uint64, amount int64) error {
 }
 
 // release returns whatever order id holds beyond what its resting remainder
-// needs.
+// needs, and forgets reservations of orders that no longer rest.
 func (x *Exchange) release(ctx context.Context, good domain.Asset, b *domain.Book, id, seq uint64) error {
 	ref := orderRef{good, id}
 	r := x.reserved[ref]
@@ -235,8 +320,7 @@ func (x *Exchange) release(ctx context.Context, good domain.Asset, b *domain.Boo
 	if err != nil {
 		return err
 	}
-	_, err = x.ledger.Post(ctx, x.actor, e)
-	return err
+	return x.post(ctx, e)
 }
 
 func (x *Exchange) halt(err error) error {
@@ -257,13 +341,15 @@ func (x *Exchange) Depth(good domain.Asset, n int) (bids, asks []domain.DepthLev
 }
 
 // Reserved returns the total each player has reserved per asset across all
-// orders. Test and reconciliation helper: it must equal the hold balances.
+// orders. It must always equal the hold balances at the port.
 func (x *Exchange) Reserved() map[domain.BalanceKey]int64 {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	out := map[domain.BalanceKey]int64{}
 	for _, r := range x.reserved {
-		out[domain.BalanceKey{Account: domain.HoldAccount(x.port, r.player), Asset: r.asset}] += r.amount
+		if r.amount != 0 {
+			out[domain.BalanceKey{Account: domain.HoldAccount(x.port, r.player), Asset: r.asset}] += r.amount
+		}
 	}
 	return out
 }
