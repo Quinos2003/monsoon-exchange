@@ -1,96 +1,120 @@
-// Package archtest enforces the hexagonal boundaries of the codebase.
 package archtest
 
 import (
-	"go/parser"
-	"go/token"
-	"io/fs"
+	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 )
 
-const module = "github.com/Quinos2003/monsoon-exchange"
-
-// forbiddenStd lists standard-library packages that are infrastructure and
-// therefore belong in adapters, not in the core.
-var forbiddenStd = []string{
-	"database/sql",
-	"net",
-	"os/exec",
-	"os/signal",
-	"syscall",
-}
-
-// TestCoreImportsNoInfra walks internal/core and fails if any file imports a
-// third-party module, an adapter package, cmd/, or an infra stdlib package.
-func TestCoreImportsNoInfra(t *testing.T) {
-	root := filepath.Join("..", "core")
-	fset := token.NewFileSet()
-	checked := 0
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() || !strings.HasSuffix(path, ".go") {
-			return nil
-		}
-		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
-		if err != nil {
-			return err
-		}
-		checked++
-		for _, imp := range f.Imports {
-			p, _ := strconv.Unquote(imp.Path.Value)
-			if reason := violation(p); reason != "" {
-				t.Errorf("%s imports %q: %s", path, p, reason)
-			}
-		}
-		return nil
-	})
+func TestRepositoryRespectsArchitecture(t *testing.T) {
+	problems, err := Check(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if checked == 0 {
-		t.Fatal("no Go files found under internal/core")
+	for _, p := range problems {
+		t.Error(p)
 	}
 }
 
-func violation(p string) string {
-	if strings.HasPrefix(p, module+"/") {
-		if strings.HasPrefix(p, module+"/internal/core/") {
-			return ""
-		}
-		return "core may only import core packages"
+func TestCoreTransitiveDepsAreClean(t *testing.T) {
+	bad, err := TransitiveCoreDeps(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
 	}
-	first, _, _ := strings.Cut(p, "/")
-	if strings.Contains(first, ".") {
-		return "core may not import third-party modules"
+	for _, p := range bad {
+		t.Errorf("core transitively depends on %s", p)
 	}
-	for _, f := range forbiddenStd {
-		if p == f || strings.HasPrefix(p, f+"/") {
-			return "infra stdlib package belongs in an adapter"
-		}
-	}
-	return ""
 }
 
-func TestViolation(t *testing.T) {
-	cases := map[string]bool{
-		"fmt":                                  false,
-		"errors":                               false,
-		module + "/internal/core/domain":       false,
-		module + "/internal/adapters/outbound": true,
-		module + "/cmd/monsoon":                true,
-		"github.com/jackc/pgx/v5":              true,
-		"database/sql":                         true,
-		"net/http":                             true,
-		"os/exec":                              true,
+func TestImportRule(t *testing.T) {
+	cases := []struct {
+		pkg, imp string
+		test     bool
+		bad      bool
+	}{
+		{coreDomain, "fmt", false, false},
+		{coreDomain, "time", false, false},
+		{coreDomain, corePorts, false, true},
+		{coreDomain, coreService, false, true},
+		{corePorts, coreDomain, false, false},
+		{corePorts, coreService, false, true},
+		{coreService, corePorts, false, false},
+		{coreService, coreRoot, false, true},
+		{coreDomain, coreRoot, false, true},
+		{coreService, outbound + "/memory", false, true},
+		{coreService, cmdRoot + "/monsoon", false, true},
+		{coreService, "github.com/jackc/pgx/v5", false, true},
+		{coreDomain, "database/sql", false, true},
+		{coreDomain, "net/http", false, true},
+		{coreDomain, "os", false, true},
+		{coreDomain, "os/exec", false, true},
+		{coreDomain, "unsafe", false, true},
+		{coreDomain, "crypto/tls", false, true},
+		{coreDomain, "math/rand/v2", false, true},
+		{coreDomain, "math/rand/v2", true, false},
+		{coreService, "crypto/rand", false, true},
+		{inbound + "/ws", outbound + "/memory", false, true},
+		{outbound + "/pg", inbound + "/ws", false, true},
+		{outbound + "/pg", cmdRoot + "/monsoon", false, true},
+		{outbound + "/pg", coreService, false, false},
+		{Module + "/internal/testkit/x", outbound + "/memory", false, true},
+		{cmdRoot + "/monsoon", outbound + "/memory", false, false},
+		{cmdRoot + "/monsoon", inbound + "/ws", false, false},
 	}
-	for p, want := range cases {
-		if got := violation(p) != ""; got != want {
-			t.Errorf("violation(%q) = %v, want %v", p, got, want)
+	for _, c := range cases {
+		if got := importRule(c.pkg, c.imp, c.test) != ""; got != c.bad {
+			t.Errorf("importRule(%s, %s, test=%v) bad=%v, want %v", c.pkg, c.imp, c.test, got, c.bad)
+		}
+	}
+}
+
+// TestCheckOnSyntheticTree builds a small module tree with known violations
+// and checks Check reports exactly those.
+func TestCheckOnSyntheticTree(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, src string) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("internal/core/domain/ok.go", "package domain\nimport \"fmt\"\nvar _ = fmt.Sprint\n")
+	write("internal/core/domain/aliased.go", "package domain\nimport db \"database/sql\"\nvar _ db.DB\n")
+	write("internal/core/domain/blank.go", "package domain\nimport _ \"github.com/lib/pq\"\n")
+	write("internal/core/domain/float.go", "package domain\nvar Price float64\n")
+	write("internal/core/domain/rand_test.go", "package domain\nimport _ \"math/rand/v2\"\n")
+	write("internal/core/domain/net_test.go", "package domain\nimport _ \"net/http\"\n")
+	write("internal/core/service/clock.go", "package service\nimport t \"time\"\nvar _ = t.Now()\nvar _ t.Duration\n")
+	write("internal/adapters/inbound/ws/ws.go", "package ws\nimport _ \""+outbound+"/memory\"\n")
+
+	problems, err := Check(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"aliased.go imports \"database/sql\"",
+		"blank.go imports \"github.com/lib/pq\"",
+		"float.go uses float64",
+		"net_test.go imports \"net/http\"",
+		"clock.go calls time.Now",
+		"ws.go imports \"" + outbound + "/memory\"",
+	}
+	if len(problems) != len(want) {
+		t.Fatalf("got %d problems, want %d:\n%s", len(problems), len(want), strings.Join(problems, "\n"))
+	}
+	for _, w := range want {
+		found := false
+		for _, p := range problems {
+			if strings.Contains(p, w) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("missing problem containing %q in:\n%s", w, strings.Join(problems, "\n"))
 		}
 	}
 }
