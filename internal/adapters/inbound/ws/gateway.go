@@ -98,10 +98,12 @@ type Gateway struct {
 
 	pubMu sync.Mutex
 
-	mu      sync.Mutex // guards clients, conns and hellos
-	clients map[*client]bool
-	conns   map[*websocket.Conn]bool
-	hellos  map[string]*bucket // per client IP
+	mu       sync.Mutex // guards clients, conns, hellos and closing
+	clients  map[*client]bool
+	closing  bool
+	sessions sync.WaitGroup
+	conns    map[*websocket.Conn]bool
+	hellos   map[string]*bucket // per client IP
 }
 
 type client struct {
@@ -121,20 +123,31 @@ func New(market Market, accounts Accounts, auth Auth, goods []domain.Asset, cfg 
 // ServeHTTP upgrades the request and runs the session until it ends.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
-	full := len(g.conns) >= g.cfg.MaxConns
+	refuse := g.closing || len(g.conns) >= g.cfg.MaxConns
+	if !refuse {
+		g.sessions.Add(1)
+	}
 	g.mu.Unlock()
-	if full {
-		http.Error(w, "server full", http.StatusServiceUnavailable)
+	if refuse {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	defer g.sessions.Done()
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: g.cfg.OriginPatterns})
 	if err != nil {
 		return
 	}
 	conn.SetReadLimit(readLimit)
 	g.mu.Lock()
-	g.conns[conn] = true
+	closing := g.closing
+	if !closing {
+		g.conns[conn] = true
+	}
 	g.mu.Unlock()
+	if closing {
+		conn.Close(websocket.StatusGoingAway, "server shutting down")
+		return
+	}
 	defer func() {
 		g.mu.Lock()
 		delete(g.conns, conn)
@@ -162,18 +175,23 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Shutdown closes every connection with StatusGoingAway. Call it before
-// closing the exchange so no session acts on a closed market.
+// Shutdown refuses new sessions, closes every connection with
+// StatusGoingAway and waits for all sessions to end. Call it before closing
+// the exchange so no session acts on a closed market.
 func (g *Gateway) Shutdown() {
 	g.mu.Lock()
+	g.closing = true
 	conns := make([]*websocket.Conn, 0, len(g.conns))
 	for c := range g.conns {
 		conns = append(conns, c)
 	}
 	g.mu.Unlock()
+	var wg sync.WaitGroup
 	for _, c := range conns {
-		c.Close(websocket.StatusGoingAway, "server shutting down")
+		wg.Go(func() { c.Close(websocket.StatusGoingAway, "server shutting down") })
 	}
+	wg.Wait()
+	g.sessions.Wait()
 }
 
 // writeLoop owns the connection's writes. It gets the channel itself, not
