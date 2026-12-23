@@ -16,8 +16,17 @@ import (
 
 // Postgres error codes the adapter maps to port errors.
 const (
-	uniqueViolation = "23505"
-	checkViolation  = "23514"
+	uniqueViolation      = "23505"
+	checkViolation       = "23514"
+	serializationFailure = "40001"
+	deadlockDetected     = "40P01"
+	lockNotAvailable     = "55P03"
+
+	entryKeyConstraint = "ledger_entries_actor_key_unique"
+	// lockTimeout bounds how long a transaction waits for a balance row, so
+	// one stuck transaction on a hot row (system:mint) cannot block every
+	// other post; the wait surfaces as ErrRetryable.
+	lockTimeout = "3s"
 )
 
 // LedgerStore implements ports.LedgerStore. Transactions run at READ
@@ -25,10 +34,15 @@ const (
 // order and the unique (actor, idem_key) constraint, not from a process
 // lock, so concurrent posts interleave for real.
 type LedgerStore struct {
-	pool *pgxpool.Pool
+	pool  *pgxpool.Pool
+	hooks testHooks
+}
 
+// testHooks lets tests inject faults; see export_test.go. Zero in
+// production.
+type testHooks struct {
 	mu       sync.Mutex
-	failNext error // test hook, see FailNextAppend
+	failNext error
 }
 
 var _ ports.LedgerStore = (*LedgerStore)(nil)
@@ -41,17 +55,34 @@ type ledgerTx struct {
 	tx pgx.Tx
 }
 
-// InTx implements ports.LedgerStore.
+// InTx implements ports.LedgerStore. Aborts a retry can fix come back as
+// ports.ErrRetryable.
 func (s *LedgerStore) InTx(ctx context.Context, fn func(ports.LedgerTx) error) error {
+	return retryable(s.inTx(ctx, fn))
+}
+
+func (s *LedgerStore) inTx(ctx context.Context, fn func(ports.LedgerTx) error) error {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// Roll back even if ctx was cancelled, so the connection is released
+	// clean.
+	defer tx.Rollback(context.WithoutCancel(ctx)) //nolint:errcheck // no-op after commit
+	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '"+lockTimeout+"'"); err != nil {
+		return err
+	}
 	if err := fn(&ledgerTx{s: s, tx: tx}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func retryable(err error) error {
+	if isCode(err, serializationFailure) || isCode(err, deadlockDetected) || isCode(err, lockNotAvailable) {
+		return fmt.Errorf("%w: %w", ports.ErrRetryable, err)
+	}
+	return err
 }
 
 func (t *ledgerTx) EntryByKey(ctx context.Context, actor, key string) (ports.StoredEntry, bool, error) {
@@ -92,7 +123,7 @@ func (t *ledgerTx) AppendEntry(ctx context.Context, actor string, e domain.Journ
 	err := t.tx.QueryRow(ctx,
 		`INSERT INTO ledger_entries (actor, idem_key, kind, fingerprint) VALUES ($1, $2, $3, $4) RETURNING seq`,
 		actor, e.IdempotencyKey, e.Kind, fp).Scan(&seq)
-	if isCode(err, uniqueViolation) {
+	if isConstraint(err, uniqueViolation, entryKeyConstraint) {
 		return 0, fmt.Errorf("%w: %s/%s", ports.ErrDuplicateKey, actor, e.IdempotencyKey)
 	}
 	if err != nil {
@@ -105,7 +136,7 @@ func (t *ledgerTx) AppendEntry(ctx context.Context, actor string, e domain.Journ
 			return 0, err
 		}
 	}
-	if err := t.s.takeFault(); err != nil {
+	if err := t.s.hooks.take(); err != nil {
 		return 0, err
 	}
 	for _, d := range deltas {
@@ -136,6 +167,11 @@ func (t *ledgerTx) AppendEntry(ctx context.Context, actor string, e domain.Journ
 func isCode(err error, code string) bool {
 	var pg *pgconn.PgError
 	return errors.As(err, &pg) && pg.Code == code
+}
+
+func isConstraint(err error, code, constraint string) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && pg.Code == code && pg.ConstraintName == constraint
 }
 
 // Balance implements ports.LedgerStore.
@@ -174,7 +210,7 @@ func (s *LedgerStore) Snapshot(ctx context.Context) (ports.LedgerSnapshot, error
 	if err != nil {
 		return snap, err
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck // read-only
+	defer tx.Rollback(context.WithoutCancel(ctx)) //nolint:errcheck // read-only
 	if err := readKeyed(ctx, tx, `SELECT account, asset, balance FROM ledger_balances`, snap.Balances); err != nil {
 		return snap, err
 	}
@@ -199,18 +235,10 @@ func readKeyed(ctx context.Context, tx pgx.Tx, sql string, into map[domain.Balan
 	return err
 }
 
-// FailNextAppend makes the next AppendEntry insert its journal rows and
-// then fail with err before touching balances. Test hook for atomicity.
-func (s *LedgerStore) FailNextAppend(err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.failNext = err
-}
-
-func (s *LedgerStore) takeFault() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	err := s.failNext
-	s.failNext = nil
+func (h *testHooks) take() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	err := h.failNext
+	h.failNext = nil
 	return err
 }
