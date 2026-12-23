@@ -45,8 +45,27 @@ var Mint = SystemAccount("mint")
 
 // Kind returns the account's kind, or "" if the id is malformed.
 func (id AccountID) Kind() AccountKind {
+	if id.Validate() != nil {
+		return ""
+	}
 	k, _, _ := strings.Cut(string(id), ":")
 	return AccountKind(k)
+}
+
+// Port returns the port of a player or hold account, or "" otherwise.
+func (id AccountID) Port() string {
+	if k := id.Kind(); k != KindPlayer && k != KindHold {
+		return ""
+	}
+	return strings.Split(string(id), ":")[1]
+}
+
+// Owner returns the player of a player or hold account, or "" otherwise.
+func (id AccountID) Owner() string {
+	if k := id.Kind(); k != KindPlayer && k != KindHold {
+		return ""
+	}
+	return strings.Split(string(id), ":")[2]
 }
 
 // MayGoNegative reports whether the account is allowed a negative balance.
