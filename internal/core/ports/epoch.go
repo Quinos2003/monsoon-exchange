@@ -5,15 +5,23 @@ import (
 	"errors"
 )
 
-// ErrPortBusy means another process already runs the exchange for a port.
-var ErrPortBusy = errors.New("port already served by another exchange")
+var (
+	// ErrPortBusy means another process already runs the exchange for a port.
+	ErrPortBusy = errors.New("port already served by another exchange")
+	// ErrLeaseLost means a lease's exclusivity can no longer be guaranteed,
+	// so another process may have opened the port.
+	ErrLeaseLost = errors.New("port lease lost")
+)
 
 // EpochLease is exclusive ownership of a port's exchange for one process
 // lifetime. Epoch is strictly greater than every epoch handed out before for
 // that port, so ledger keys scoped by it never collide across restarts.
-// Release gives up ownership; it is safe to call more than once.
+// Alive returns nil while the lease is still exclusive and ErrLeaseLost
+// (possibly wrapped) once it is not. Release gives up ownership; it is safe
+// to call more than once.
 type EpochLease struct {
 	Epoch   int64
+	Alive   func(ctx context.Context) error
 	Release func()
 }
 

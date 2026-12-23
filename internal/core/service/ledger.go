@@ -140,7 +140,9 @@ func (l *Ledger) Reconcile(ctx context.Context) error {
 	return nil
 }
 
-// Holds lists every non-zero balance on a hold account at port.
+// Holds lists every non-zero balance on a hold account at port. It scans a
+// full ledger snapshot, which is fine for its one caller (opening a port)
+// but too costly for per-command use.
 func (l *Ledger) Holds(ctx context.Context, port string) (map[domain.BalanceKey]int64, error) {
 	snap, err := l.store.Snapshot(ctx)
 	if err != nil {
