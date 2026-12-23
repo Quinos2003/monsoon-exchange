@@ -69,11 +69,22 @@ func TestKindRules(t *testing.T) {
 		{"mint to hold", entry(EntryMint, Posting{Mint, Rice, -5}, Posting{ashaHold, Rice, 5}), false},
 		{"mint from player", entry(EntryMint, Posting{ravi, Rice, -5}, Posting{asha, Rice, 5}), false},
 		{"mint to system", entry(EntryMint, Posting{Mint, Rice, -5}, Posting{sink, Rice, 5}), false},
-		{"trade players", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{ravi, Coin, 5}), true},
-		{"trade from hold", entry(EntryTrade, Posting{ashaHold, Coin, -5}, Posting{ravi, Coin, 5}, Posting{raviHold, Rice, -1}, Posting{asha, Rice, 1}), true},
-		{"trade creates money", entry(EntryTrade, Posting{Mint, Coin, -5}, Posting{asha, Coin, 5}), false},
-		{"trade into hold", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{raviHold, Coin, 5}), false},
-		{"trade across ports", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{ashaSalt, Coin, 5}), false},
+		{"trade from holds", entry(EntryTrade, Posting{ashaHold, Coin, -5}, Posting{ravi, Coin, 5}, Posting{raviHold, Rice, -1}, Posting{asha, Rice, 1}), true},
+		{"trade from spendable", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{ravi, Coin, 5}, Posting{ravi, Rice, -1}, Posting{asha, Rice, 1}), true},
+		{"trade split source", entry(EntryTrade, Posting{asha, Coin, -3}, Posting{ashaHold, Coin, -2}, Posting{ravi, Coin, 5}, Posting{ravi, Rice, -1}, Posting{asha, Rice, 1}), true},
+		{"trade creates money", entry(EntryTrade, Posting{Mint, Coin, -5}, Posting{asha, Coin, 5}, Posting{asha, Rice, -1}, Posting{Mint, Rice, 1}), false},
+		{"trade into hold", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{raviHold, Coin, 5}, Posting{ravi, Rice, -1}, Posting{asha, Rice, 1}), false},
+		{"trade across ports", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{PlayerAccount("saltmere", "ravi"), Coin, 5}, Posting{PlayerAccount("saltmere", "ravi"), Rice, -1}, Posting{asha, Rice, 1}), false},
+		// Regression probes from review: none of these is a fill.
+		{"one-sided", entry(EntryTrade, Posting{raviHold, Coin, -100}, Posting{asha, Coin, 100}), false},
+		{"gift", entry(EntryTrade, Posting{asha, Rice, -5}, Posting{meera, Rice, 5}), false},
+		{"two holds to third", entry(EntryTrade, Posting{ashaHold, Coin, -5}, Posting{raviHold, Coin, -5}, Posting{meera, Coin, 10}), false},
+		{"self fill", entry(EntryTrade, Posting{ashaHold, Coin, -5}, Posting{asha, Coin, 5}), false},
+		{"self fill two assets", entry(EntryTrade, Posting{ashaHold, Coin, -5}, Posting{asha, Coin, 5}, Posting{ashaHold, Rice, -1}, Posting{asha, Rice, 1}), false},
+		{"rice for rice", entry(EntryTrade, Posting{asha, Rice, -5}, Posting{ravi, Rice, 5}), false},
+		{"two goods", entry(EntryTrade, Posting{asha, Salt, -5}, Posting{ravi, Salt, 5}, Posting{ravi, Rice, -1}, Posting{asha, Rice, 1}), false},
+		{"three players", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{ravi, Coin, 3}, Posting{meera, Coin, 2}, Posting{ravi, Rice, -1}, Posting{asha, Rice, 1}), false},
+		{"pays both assets", entry(EntryTrade, Posting{asha, Coin, -5}, Posting{ravi, Coin, 5}, Posting{asha, Rice, -1}, Posting{ravi, Rice, 1}), false},
 		{"hold own", entry(EntryHold, Posting{asha, Coin, -5}, Posting{ashaHold, Coin, 5}), true},
 		{"hold other player", entry(EntryHold, Posting{asha, Coin, -5}, Posting{raviHold, Coin, 5}), false},
 		{"hold reversed", entry(EntryHold, Posting{ashaHold, Coin, -5}, Posting{asha, Coin, 5}), false},
@@ -88,6 +99,33 @@ func TestKindRules(t *testing.T) {
 		}
 		if !c.ok && !errors.Is(err, ErrInvalidEntry) {
 			t.Errorf("%s: want ErrInvalidEntry, got %v", c.name, err)
+		}
+	}
+}
+
+func TestFillEntry(t *testing.T) {
+	f := Fill{Port: "kaveri", Buyer: "asha", Seller: "ravi", Good: Rice, Qty: 3, Coin: 450, BuyerFromHold: true}
+	e, err := f.Entry("fill-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := e.Apply(map[BalanceKey]int64{{ashaHold, Coin}: 450, {ravi, Rice}: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[BalanceKey]int64{{ashaHold, Coin}: 0, {ravi, Coin}: 450, {ravi, Rice}: 0, {asha, Rice}: 3}
+	if fmt.Sprint(next) != fmt.Sprint(want) {
+		t.Fatalf("got %v, want %v", next, want)
+	}
+	bad := []Fill{
+		{Port: "kaveri", Buyer: "asha", Seller: "asha", Good: Rice, Qty: 1, Coin: 1},
+		{Port: "kaveri", Buyer: "asha", Seller: "ravi", Good: Coin, Qty: 1, Coin: 1},
+		{Port: "kaveri", Buyer: "asha", Seller: "ravi", Good: Rice, Qty: 0, Coin: 1},
+		{Port: "kaveri", Buyer: "asha", Seller: "ravi", Good: Rice, Qty: 1, Coin: -1},
+	}
+	for _, f := range bad {
+		if _, err := f.Entry("k"); !errors.Is(err, ErrInvalidEntry) {
+			t.Errorf("%+v: want ErrInvalidEntry, got %v", f, err)
 		}
 	}
 }
@@ -112,6 +150,13 @@ func TestFingerprintNoKindInjection(t *testing.T) {
 	}
 	if e2.Validate() == nil {
 		t.Fatal("free-text kind accepted")
+	}
+}
+
+func TestFingerprintCoversKind(t *testing.T) {
+	ps := []Posting{{asha, Coin, -1}, {ravi, Coin, 1}}
+	if entry("a", ps...).Fingerprint() == entry("b", ps...).Fingerprint() {
+		t.Fatal("kind not part of fingerprint")
 	}
 }
 
@@ -186,7 +231,7 @@ func permutations(n int) [][]int {
 }
 
 func TestApplyRejectsOverdraft(t *testing.T) {
-	e := tr(t, "k", EntryTrade, asha, ravi, Coin, 10)
+	e := tr(t, "k", EntryHold, asha, ashaHold, Coin, 10)
 	cur := map[BalanceKey]int64{{asha, Coin}: 9}
 	if _, err := e.Apply(cur); !errors.Is(err, ErrInsufficientFunds) {
 		t.Fatalf("want ErrInsufficientFunds, got %v", err)
@@ -196,7 +241,7 @@ func TestApplyRejectsOverdraft(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if next[BalanceKey{asha, Coin}] != 0 || next[BalanceKey{ravi, Coin}] != 10 {
+	if next[BalanceKey{asha, Coin}] != 0 || next[BalanceKey{ashaHold, Coin}] != 10 {
 		t.Fatalf("bad balances %v", next)
 	}
 	if cur[BalanceKey{asha, Coin}] != 10 {
@@ -239,34 +284,38 @@ func TestApplyOverflowCorners(t *testing.T) {
 // verdicts and results do not depend on posting order.
 func randomEntry(r *rand.Rand) JournalEntry {
 	accounts := []AccountID{Mint, asha, ravi, meera, ashaHold, raviHold}
-	assets := []Asset{Coin, Rice}
 	kinds := []string{EntryMint, EntryTrade, EntryHold, EntryRelease}
 	e := entry(kinds[r.IntN(len(kinds))])
-	n := 2 + r.IntN(4)
-	var net int64
-	asset := assets[r.IntN(2)]
-	for i := 0; i < n-1; i++ {
-		amt := r.Int64N(2001) - 1000
-		switch r.IntN(20) {
-		case 0:
-			amt = math.MaxInt64
-		case 1:
-			amt = -math.MaxInt64
+	assets := []Asset{[]Asset{Coin, Rice}[r.IntN(2)]}
+	if r.IntN(3) == 0 {
+		assets = []Asset{Coin, Rice} // trade-shaped
+	}
+	for _, asset := range assets {
+		n := 2 + r.IntN(2)
+		var net int64
+		for i := 0; i < n-1; i++ {
+			amt := r.Int64N(2001) - 1000
+			switch r.IntN(20) {
+			case 0:
+				amt = math.MaxInt64
+			case 1:
+				amt = -math.MaxInt64
+			}
+			e.Postings = append(e.Postings, Posting{accounts[r.IntN(len(accounts))], asset, amt})
+			net -= amt
 		}
-		e.Postings = append(e.Postings, Posting{accounts[r.IntN(len(accounts))], asset, amt})
-		net -= amt
+		if r.IntN(10) == 0 {
+			net++ // sometimes unbalanced
+		}
+		e.Postings = append(e.Postings, Posting{accounts[r.IntN(len(accounts))], asset, net})
 	}
-	if r.IntN(10) == 0 {
-		net++ // sometimes unbalanced
-	}
-	e.Postings = append(e.Postings, Posting{accounts[r.IntN(len(accounts))], asset, net})
 	return e
 }
 
 func TestShuffleInvariance(t *testing.T) {
 	r := rand.New(rand.NewPCG(3, 5))
-	valid := 0
-	for i := 0; i < 20000; i++ {
+	valid, trades := 0, 0
+	for i := 0; i < 50000; i++ {
 		e := randomEntry(r)
 		cur := map[BalanceKey]int64{}
 		for _, p := range e.Postings {
@@ -277,6 +326,9 @@ func TestShuffleInvariance(t *testing.T) {
 		fp := e.Fingerprint()
 		if vErr == nil {
 			valid++
+			if e.Kind == EntryTrade {
+				trades++
+			}
 		}
 		for s := 0; s < 4; s++ {
 			sh := e
@@ -299,8 +351,8 @@ func TestShuffleInvariance(t *testing.T) {
 			}
 		}
 	}
-	if valid < 200 {
-		t.Fatalf("only %d valid entries generated", valid)
+	if valid < 200 || trades < 10 {
+		t.Fatalf("only %d valid entries (%d trades) generated", valid, trades)
 	}
 }
 
@@ -320,11 +372,16 @@ func TestApplyPreservesConservation(t *testing.T) {
 		case 0:
 			e = tr(t, "k", EntryMint, Mint, players[r.IntN(3)], asset, amt)
 		case 1:
-			from, to := players[r.IntN(3)], players[r.IntN(3)]
-			if from == to {
+			buyer, seller := players[r.IntN(3)], players[r.IntN(3)]
+			if buyer == seller || asset == Coin {
 				continue
 			}
-			e = tr(t, "k", EntryTrade, from, to, asset, amt)
+			f := Fill{Port: "kaveri", Buyer: buyer.Owner(), Seller: seller.Owner(), Good: asset,
+				Qty: amt, Coin: r.Int64N(1000) + 1, BuyerFromHold: r.IntN(2) == 0, SellerFromHold: r.IntN(2) == 0}
+			var err error
+			if e, err = f.Entry("k"); err != nil {
+				t.Fatal(err)
+			}
 		case 2:
 			p := players[r.IntN(3)]
 			e = tr(t, "k", EntryHold, p, HoldAccount(p.Port(), p.Owner()), asset, amt)
