@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
@@ -318,4 +319,40 @@ func Replay(port string, good domain.Asset, recs []ports.MarketRecord) (*domain.
 		}
 	}
 	return b, nil
+}
+
+// ReleaseOrphanHolds returns funds held for orders this exchange does not
+// know about to their owners. Books are not yet recovered from the event
+// log, so after a restart every hold at the port is orphaned. bootID makes
+// the release keys unique per start. Call before serving.
+func (x *Exchange) ReleaseOrphanHolds(ctx context.Context, holds map[domain.BalanceKey]int64, bootID string) error {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if len(x.reserved) > 0 {
+		return fmt.Errorf("exchange %s already has open orders", x.port)
+	}
+	keys := make([]domain.BalanceKey, 0, len(holds))
+	for k := range holds {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].Account != keys[j].Account {
+			return keys[i].Account < keys[j].Account
+		}
+		return keys[i].Asset < keys[j].Asset
+	})
+	for _, k := range keys {
+		if k.Account.Kind() != domain.KindHold || k.Account.Port() != x.port || holds[k] <= 0 {
+			continue
+		}
+		e, err := domain.Transfer(fmt.Sprintf("orphan:%s:%s:%s", bootID, k.Account.Owner(), k.Asset), domain.EntryRelease,
+			k.Account, domain.PlayerAccount(x.port, k.Account.Owner()), k.Asset, holds[k])
+		if err != nil {
+			return err
+		}
+		if _, err := x.ledger.Post(ctx, x.actor, e); err != nil {
+			return err
+		}
+	}
+	return nil
 }
