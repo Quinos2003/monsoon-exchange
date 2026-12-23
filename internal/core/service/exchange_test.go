@@ -76,6 +76,9 @@ var _ ports.Ledger = (*mapLedger)(nil)
 type counterEpochs struct {
 	next int64
 	held map[string]bool
+	// aliveChecks, when positive, is how many Alive calls succeed before
+	// the lease is reported lost.
+	aliveChecks int
 }
 
 func (c *counterEpochs) Acquire(_ context.Context, port string) (ports.EpochLease, error) {
@@ -89,6 +92,12 @@ func (c *counterEpochs) Acquire(_ context.Context, port string) (ports.EpochLeas
 	c.next++
 	return ports.EpochLease{Epoch: c.next, Release: func() { c.held[port] = false },
 		Alive: func(context.Context) error {
+			if c.aliveChecks > 0 {
+				c.aliveChecks--
+				if c.aliveChecks == 0 {
+					c.held[port] = false
+				}
+			}
 			if !c.held[port] {
 				return ports.ErrLeaseLost
 			}
@@ -403,6 +412,16 @@ func TestLogReplaysWithinEpoch(t *testing.T) {
 	if _, err := Replay("kaveri", x.Epoch()+1, domain.Rice, log.recs); err == nil {
 		t.Fatal("records replayed under another epoch")
 	}
+	short := append([]ports.MarketRecord(nil), log.recs...)
+	short[1].Events = short[1].Events[:len(short[1].Events)-1]
+	if _, err := Replay("kaveri", x.Epoch(), domain.Rice, short); err == nil {
+		t.Fatal("record missing its last event replayed cleanly")
+	}
+	long := append([]ports.MarketRecord(nil), log.recs...)
+	long[1].Events = append(append([]domain.Event(nil), long[1].Events...), domain.Event{Seq: 99, Kind: domain.EvRested})
+	if _, err := Replay("kaveri", x.Epoch(), domain.Rice, long); err == nil {
+		t.Fatal("record with an extra event replayed cleanly")
+	}
 	log.recs[1].Events[1].Qty = 3
 	if _, err := Replay("kaveri", x.Epoch(), domain.Rice, log.recs); err == nil {
 		t.Fatal("tampered log replayed cleanly")
@@ -423,5 +442,28 @@ func TestEventLogFailureHalts(t *testing.T) {
 	}
 	if _, err := x.Place(bg, domain.Rice, limitOrder("asha", "b", domain.Buy, 100, 1)); !errors.Is(err, ErrHalted) {
 		t.Fatalf("want ErrHalted, got %v", err)
+	}
+}
+
+// TestLeaseLostAfterEngineStopsSettlement loses the lease between the
+// command's first check and settlement: the engine matched, but nothing may
+// settle and the exchange halts.
+func TestLeaseLostAfterEngineStopsSettlement(t *testing.T) {
+	l := newMapLedger()
+	l.fund("asha", domain.Coin, 10_000)
+	l.fund("ravi", domain.Rice, 10)
+	epochs := &counterEpochs{}
+	x := open(t, l, epochs)
+	mustPlace(t, x, limitOrder("ravi", "s", domain.Sell, 100, 2))
+	epochs.aliveChecks = 2 // the check before the engine passes, the one after fails
+	evs, err := x.Place(bg, domain.Rice, limitOrder("asha", "b", domain.Buy, 100, 2))
+	if !errors.Is(err, ports.ErrLeaseLost) || !errors.Is(err, ErrHalted) {
+		t.Fatalf("want lease lost, got %v", err)
+	}
+	if len(evs) == 0 {
+		t.Fatal("engine events not returned with the error")
+	}
+	if l.get(domain.PlayerAccount, "asha", domain.Rice) != 0 || l.get(domain.PlayerAccount, "ravi", domain.Coin) != 0 {
+		t.Fatal("trade settled after the lease was lost")
 	}
 }
