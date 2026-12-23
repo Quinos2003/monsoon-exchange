@@ -87,12 +87,18 @@ func (c *counterEpochs) Acquire(_ context.Context, port string) (ports.EpochLeas
 	}
 	c.held[port] = true
 	c.next++
-	return ports.EpochLease{Epoch: c.next, Release: func() { c.held[port] = false }}, nil
+	return ports.EpochLease{Epoch: c.next, Release: func() { c.held[port] = false },
+		Alive: func(context.Context) error {
+			if !c.held[port] {
+				return ports.ErrLeaseLost
+			}
+			return nil
+		}}, nil
 }
 
 func open(t *testing.T, l ports.Ledger, e *counterEpochs) *Exchange {
 	t.Helper()
-	x, err := Open(bg, "kaveri", l, e, []domain.Asset{domain.Rice})
+	x, err := Open(bg, "kaveri", l, &sliceLog{}, e, []domain.Asset{domain.Rice})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,6 +117,20 @@ func (m *mapLedger) get(kind func(string, string) domain.AccountID, player strin
 
 var bg = context.Background()
 
+// sliceLog is an in-test ports.EventLog.
+type sliceLog struct {
+	recs []ports.MarketRecord
+	fail error
+}
+
+func (s *sliceLog) Append(_ context.Context, r ports.MarketRecord) error {
+	if s.fail != nil {
+		return s.fail
+	}
+	s.recs = append(s.recs, r)
+	return nil
+}
+
 func limitOrder(player, coid string, side domain.Side, price, qty int64) domain.PlaceOrder {
 	return domain.PlaceOrder{Player: player, ClientOrderID: coid, Side: side, Type: domain.Limit, Price: price, Qty: qty}
 }
@@ -121,7 +141,7 @@ func newTestExchange() (*Exchange, *mapLedger) {
 		l.fund(p, domain.Coin, 10_000)
 		l.fund(p, domain.Rice, 100)
 	}
-	x, err := Open(bg, "kaveri", l, &counterEpochs{}, []domain.Asset{domain.Rice})
+	x, err := Open(bg, "kaveri", l, &sliceLog{}, &counterEpochs{}, []domain.Asset{domain.Rice})
 	if err != nil {
 		panic(err)
 	}
@@ -261,7 +281,7 @@ func TestSettlementFailureHalts(t *testing.T) {
 }
 
 func TestOpenRejectsCoinMarket(t *testing.T) {
-	if _, err := Open(bg, "kaveri", newMapLedger(), &counterEpochs{}, []domain.Asset{domain.Coin}); err == nil {
+	if _, err := Open(bg, "kaveri", newMapLedger(), &sliceLog{}, &counterEpochs{}, []domain.Asset{domain.Coin}); err == nil {
 		t.Fatal("coin market accepted")
 	}
 }
@@ -319,7 +339,7 @@ func TestOnePortOneExchange(t *testing.T) {
 	l := newMapLedger()
 	epochs := &counterEpochs{}
 	x := open(t, l, epochs)
-	if _, err := Open(bg, "kaveri", l, epochs, []domain.Asset{domain.Rice}); !errors.Is(err, ports.ErrPortBusy) {
+	if _, err := Open(bg, "kaveri", l, &sliceLog{}, epochs, []domain.Asset{domain.Rice}); !errors.Is(err, ports.ErrPortBusy) {
 		t.Fatalf("want ErrPortBusy, got %v", err)
 	}
 	x.Close()
@@ -351,5 +371,57 @@ func TestUnknownGood(t *testing.T) {
 	x, _ := newTestExchange()
 	if _, err := x.Place(bg, domain.Salt, limitOrder("asha", "b1", domain.Buy, 1, 1)); !errors.Is(err, ErrUnknownGood) {
 		t.Fatal(err)
+	}
+}
+
+func TestLogReplaysWithinEpoch(t *testing.T) {
+	log := &sliceLog{}
+	l := newMapLedger()
+	l.fund("asha", domain.Coin, 10_000)
+	l.fund("ravi", domain.Rice, 10)
+	x, err := Open(bg, "kaveri", l, log, &counterEpochs{}, []domain.Asset{domain.Rice})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustPlace(t, x, limitOrder("ravi", "s", domain.Sell, 100, 5))
+	mustPlace(t, x, limitOrder("asha", "b", domain.Buy, 100, 2))
+	mustPlace(t, x, limitOrder("asha", "b", domain.Buy, 100, 2)) // replay: not logged
+	mustPlace(t, x, limitOrder("asha", "bad", domain.Buy, 0, 2)) // engine rejection: logged
+	if _, err := x.Cancel(bg, domain.Rice, domain.CancelOrder{Player: "ravi", OrderID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if len(log.recs) != 4 || log.recs[0].Epoch != x.Epoch() || log.recs[0].Port != "kaveri" {
+		t.Fatalf("records %+v", log.recs)
+	}
+	rebuilt, err := Replay("kaveri", x.Epoch(), domain.Rice, log.recs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(rebuilt.Snapshot()) != fmt.Sprint(x.Book(domain.Rice).Snapshot()) {
+		t.Fatal("rebuilt book differs")
+	}
+	if _, err := Replay("kaveri", x.Epoch()+1, domain.Rice, log.recs); err == nil {
+		t.Fatal("records replayed under another epoch")
+	}
+	log.recs[1].Events[1].Qty = 3
+	if _, err := Replay("kaveri", x.Epoch(), domain.Rice, log.recs); err == nil {
+		t.Fatal("tampered log replayed cleanly")
+	}
+	bad := []ports.MarketRecord{{Port: "kaveri", Epoch: x.Epoch(), Good: domain.Rice}}
+	if _, err := Replay("kaveri", x.Epoch(), domain.Rice, bad); err == nil {
+		t.Fatal("record without command accepted")
+	}
+}
+
+func TestEventLogFailureHalts(t *testing.T) {
+	l := newMapLedger()
+	l.fund("asha", domain.Coin, 10_000)
+	log := &sliceLog{fail: errors.New("log full")}
+	x, err := Open(bg, "kaveri", l, log, &counterEpochs{}, []domain.Asset{domain.Rice})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.Place(bg, domain.Rice, limitOrder("asha", "b", domain.Buy, 100, 1)); !errors.Is(err, ErrHalted) {
+		t.Fatalf("want ErrHalted, got %v", err)
 	}
 }

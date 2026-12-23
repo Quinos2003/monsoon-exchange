@@ -15,10 +15,21 @@ import (
 	"github.com/Quinos2003/monsoon-exchange/internal/core/service"
 )
 
+// sliceLog keeps records for replay checks.
+type sliceLog struct{ recs []ports.MarketRecord }
+
+func (s *sliceLog) Append(_ context.Context, r ports.MarketRecord) error {
+	s.recs = append(s.recs, r)
+	return nil
+}
+
 // Harness is a fresh, empty ledger store and an epoch store.
 type Harness struct {
 	Store  ports.LedgerStore
 	Epochs ports.EpochStore
+	// RevokeLease ends port's live lease behind its holder's back, as a
+	// crashed lease backend would. Required.
+	RevokeLease func(port string)
 }
 
 const port = "kaveri"
@@ -31,6 +42,7 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 	t.Run("RandomTrading", func(t *testing.T) { randomTrading(t, newHarness(t)) })
 	t.Run("CrashAtEveryPostRecovers", func(t *testing.T) { crashRecovery(t, newHarness) })
 	t.Run("OnePortOneExchange", func(t *testing.T) { portBusy(t, newHarness(t)) })
+	t.Run("LeaseLossHalts", func(t *testing.T) { leaseLoss(t, newHarness(t)) })
 }
 
 func fund(t *testing.T, l ports.Ledger, player string, asset domain.Asset, amount int64) {
@@ -56,7 +68,7 @@ func bal(t *testing.T, l ports.Ledger, account domain.AccountID, asset domain.As
 
 func open(t *testing.T, l ports.Ledger, epochs ports.EpochStore) *service.Exchange {
 	t.Helper()
-	x, err := service.Open(ctx, port, l, epochs, []domain.Asset{domain.Rice})
+	x, err := service.Open(ctx, port, l, &sliceLog{}, epochs, []domain.Asset{domain.Rice})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +144,11 @@ func randomTrading(t *testing.T, h Harness) {
 		fund(t, l, p, domain.Coin, 50_000)
 		fund(t, l, p, domain.Rice, 300)
 	}
-	x := open(t, l, h.Epochs)
+	log := &sliceLog{}
+	x, err := service.Open(ctx, port, l, log, h.Epochs, []domain.Asset{domain.Rice})
+	if err != nil {
+		t.Fatal(err)
+	}
 	r := rand.New(rand.NewPCG(5, 8))
 	var ids []uint64
 	trades := 0
@@ -173,6 +189,13 @@ func randomTrading(t *testing.T, h Harness) {
 	}
 	if err := l.Reconcile(ctx); err != nil {
 		t.Fatal(err)
+	}
+	rebuilt, err := service.Replay(port, x.Epoch(), domain.Rice, log.recs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(rebuilt.Snapshot()) != fmt.Sprint(x.Book(domain.Rice).Snapshot()) {
+		t.Fatal("replayed book differs from live book")
 	}
 	x.Close()
 	open(t, l, h.Epochs)
@@ -254,7 +277,7 @@ func crashRecovery(t *testing.T, newHarness func(t *testing.T) Harness) {
 		fund(t, counter, p, domain.Rice, 50)
 	}
 	setup := counter.calls
-	x, err := service.Open(ctx, port, counter, clean.Epochs, []domain.Asset{domain.Rice})
+	x, err := service.Open(ctx, port, counter, &sliceLog{}, clean.Epochs, []domain.Asset{domain.Rice})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +295,7 @@ func crashRecovery(t *testing.T, newHarness func(t *testing.T) Harness) {
 			fund(t, l, p, domain.Rice, 50)
 		}
 		failing := &failingLedger{Ledger: l, n: n}
-		x, err := service.Open(ctx, port, failing, h.Epochs, []domain.Asset{domain.Rice})
+		x, err := service.Open(ctx, port, failing, &sliceLog{}, h.Epochs, []domain.Asset{domain.Rice})
 		if err != nil {
 			t.Fatalf("n=%d: open: %v", n, err)
 		}
@@ -287,7 +310,7 @@ func crashRecovery(t *testing.T, newHarness func(t *testing.T) Harness) {
 func portBusy(t *testing.T, h Harness) {
 	l := service.NewLedger(h.Store)
 	x := open(t, l, h.Epochs)
-	if _, err := service.Open(ctx, port, l, h.Epochs, []domain.Asset{domain.Rice}); !errors.Is(err, ports.ErrPortBusy) {
+	if _, err := service.Open(ctx, port, l, &sliceLog{}, h.Epochs, []domain.Asset{domain.Rice}); !errors.Is(err, ports.ErrPortBusy) {
 		t.Fatalf("want ErrPortBusy, got %v", err)
 	}
 	x.Close()
@@ -295,4 +318,34 @@ func portBusy(t *testing.T, h Harness) {
 	if y.Epoch() <= x.Epoch() {
 		t.Fatalf("epoch %d after %d", y.Epoch(), x.Epoch())
 	}
+}
+
+// leaseLoss revokes a live lease: a second exchange can then open the port,
+// so the first must refuse every further command without touching its
+// books or the ledger.
+func leaseLoss(t *testing.T, h Harness) {
+	if h.RevokeLease == nil {
+		t.Fatal("harness must provide RevokeLease")
+	}
+	l := service.NewLedger(h.Store)
+	fund(t, l, "asha", domain.Rice, 10)
+	fund(t, l, "ravi", domain.Coin, 1000)
+	x := open(t, l, h.Epochs)
+	place(t, x, limit("asha", "s", domain.Sell, 100, 2))
+	h.RevokeLease(port)
+	evs, err := x.Place(ctx, domain.Rice, limit("ravi", "b", domain.Buy, 100, 2))
+	if !errors.Is(err, ports.ErrLeaseLost) || !errors.Is(err, service.ErrHalted) || len(evs) != 0 {
+		t.Fatalf("want lease-lost halt and no events, got %v, %v", evs, err)
+	}
+	if _, err := x.Cancel(ctx, domain.Rice, domain.CancelOrder{Player: "asha", OrderID: 1}); !errors.Is(err, service.ErrHalted) {
+		t.Fatalf("cancel after lease loss: %v", err)
+	}
+	if got := bal(t, l, domain.PlayerAccount(port, "ravi"), domain.Coin); got != 1000 {
+		t.Fatalf("ravi coin moved: %d", got)
+	}
+	y := open(t, l, h.Epochs) // the port is free again; its holds come back
+	if y.Epoch() <= x.Epoch() {
+		t.Fatalf("epoch %d after %d", y.Epoch(), x.Epoch())
+	}
+	holdsZero(t, l)
 }

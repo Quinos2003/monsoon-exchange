@@ -57,6 +57,7 @@ type Exchange struct {
 	epoch  int64
 	actor  string
 	ledger ports.Ledger
+	log    ports.EventLog
 	lease  ports.EpochLease
 
 	mu       sync.Mutex
@@ -71,8 +72,9 @@ type orderRef struct {
 }
 
 // Open takes a new epoch for port, releases every hold left at the port
-// and opens an empty book for each good.
-func Open(ctx context.Context, port string, ledger ports.Ledger, epochs ports.EpochStore, goods []domain.Asset) (*Exchange, error) {
+// and opens an empty book for each good. Every command a book processes is
+// appended to log, tagged with the epoch, before it is settled.
+func Open(ctx context.Context, port string, ledger ports.Ledger, log ports.EventLog, epochs ports.EpochStore, goods []domain.Asset) (*Exchange, error) {
 	books := map[domain.Asset]*domain.Book{}
 	for _, g := range goods {
 		b, err := domain.NewBook(port, g)
@@ -90,6 +92,7 @@ func Open(ctx context.Context, port string, ledger ports.Ledger, epochs ports.Ep
 		epoch:    lease.Epoch,
 		actor:    fmt.Sprintf("exchange:%s:%d", port, lease.Epoch),
 		ledger:   ledger,
+		log:      log,
 		lease:    lease,
 		books:    books,
 		reserved: map[orderRef]*reservation{},
@@ -142,6 +145,14 @@ func (x *Exchange) releaseAllHolds(ctx context.Context) error {
 
 // post writes e, retrying transient failures, and treats a replay as an
 // error: every key this exchange writes must be new.
+//
+// Only ErrRetryable and ErrContention are retried: the store guarantees
+// nothing committed. Errors with an unknown outcome (a lost connection) are
+// not retried; with epoch-scoped keys a post that committed but was not
+// acknowledged would come back Replayed and fail as ErrUnexpectedReplay
+// anyway, so halting is the correct response. Worst case a post stalls for
+// settleAttempts x the ledger's own attempts x the store's lock timeout
+// (5 x 3 x 3s, about 45s on Postgres) while holding the exchange lock.
 func (x *Exchange) post(ctx context.Context, e domain.JournalEntry) error {
 	var err error
 	for range settleAttempts {
@@ -157,9 +168,14 @@ func (x *Exchange) post(ctx context.Context, e domain.JournalEntry) error {
 	return err
 }
 
-func (x *Exchange) book(good domain.Asset) (*domain.Book, error) {
+// book returns good's book after checking the exchange may still act: not
+// halted and still the port's only exchange.
+func (x *Exchange) book(ctx context.Context, good domain.Asset) (*domain.Book, error) {
 	if x.halted != nil {
-		return nil, fmt.Errorf("%w: %v", ErrHalted, x.halted)
+		return nil, fmt.Errorf("%w: %w", ErrHalted, x.halted)
+	}
+	if err := x.lease.Alive(ctx); err != nil {
+		return nil, x.halt(fmt.Errorf("%w: %v", ports.ErrLeaseLost, err))
 	}
 	b, ok := x.books[good]
 	if !ok {
@@ -178,17 +194,23 @@ func (x *Exchange) book(good domain.Asset) (*domain.Book, error) {
 // published. If the reservation fails for lack of funds the result is an
 // unsequenced Rejected event with reason insufficient-funds and the engine
 // never sees the command. Ledger work is not cancellable by ctx once begun.
+//
+// Events returned together with a non-nil error must not be published: the
+// engine may have matched while settlement failed and the exchange halted.
 func (x *Exchange) Place(ctx context.Context, good domain.Asset, cmd domain.PlaceOrder) ([]domain.Event, error) {
 	ctx = context.WithoutCancel(ctx)
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	b, err := x.book(good)
+	b, err := x.book(ctx, good)
 	if err != nil {
 		return nil, err
 	}
-	resubmit := b.Accepted(cmd.Player, cmd.ClientOrderID)
-	if resubmit || cmd.Validate() != nil {
-		return b.Place(cmd), nil // replay, reuse rejection or validation rejection
+	if b.Accepted(cmd.Player, cmd.ClientOrderID) {
+		return b.Place(cmd), nil // replay or reuse rejection: nothing changed, nothing logged
+	}
+	if cmd.Validate() != nil {
+		evs := b.Place(cmd) // the engine sequences the rejection
+		return evs, x.record(ctx, ports.MarketRecord{Good: good, Place: &cmd, Events: evs})
 	}
 	asset, amount := good, cmd.Qty
 	if cmd.Side == domain.Buy {
@@ -212,20 +234,27 @@ func (x *Exchange) Place(ctx context.Context, good domain.Asset, cmd domain.Plac
 	if evs[0].Kind != domain.EvAccepted {
 		return evs, x.halt(fmt.Errorf("engine refused a validated new order: %v", evs[0]))
 	}
+	if err := x.record(ctx, ports.MarketRecord{Good: good, Place: &cmd, Events: evs}); err != nil {
+		return evs, err
+	}
 	x.reserved[orderRef{good, evs[0].OrderID}] = &reservation{player: cmd.Player, asset: asset, amount: amount}
 	return evs, x.settle(ctx, good, b, evs)
 }
 
-// Cancel cancels a resting order and releases its reservation.
+// Cancel cancels a resting order and releases its reservation. As with
+// Place, events returned with a non-nil error must not be published.
 func (x *Exchange) Cancel(ctx context.Context, good domain.Asset, cmd domain.CancelOrder) ([]domain.Event, error) {
 	ctx = context.WithoutCancel(ctx)
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	b, err := x.book(good)
+	b, err := x.book(ctx, good)
 	if err != nil {
 		return nil, err
 	}
 	evs := b.Cancel(cmd)
+	if err := x.record(ctx, ports.MarketRecord{Good: good, Cancel: &cmd, Events: evs}); err != nil {
+		return evs, err
+	}
 	return evs, x.settle(ctx, good, b, evs)
 }
 
@@ -323,9 +352,19 @@ func (x *Exchange) release(ctx context.Context, good domain.Asset, b *domain.Boo
 	return x.post(ctx, e)
 }
 
+// record appends to the event log. The engine has already applied the
+// command, so a failed append halts the exchange.
+func (x *Exchange) record(ctx context.Context, rec ports.MarketRecord) error {
+	rec.Port, rec.Epoch = x.port, x.epoch
+	if err := x.log.Append(ctx, rec); err != nil {
+		return x.halt(fmt.Errorf("event log: %w", err))
+	}
+	return nil
+}
+
 func (x *Exchange) halt(err error) error {
 	x.halted = err
-	return fmt.Errorf("%w: %v", ErrHalted, err)
+	return fmt.Errorf("%w: %w", ErrHalted, err)
 }
 
 // Depth returns up to n levels per side of good's book.
@@ -352,4 +391,45 @@ func (x *Exchange) Reserved() map[domain.BalanceKey]int64 {
 		}
 	}
 	return out
+}
+
+// Replay feeds one epoch's records for a good through a fresh book and
+// checks that every command reproduces its recorded events exactly. Books
+// start empty each epoch, so records from different epochs or ports are
+// rejected. It returns the rebuilt book.
+func Replay(port string, epoch int64, good domain.Asset, recs []ports.MarketRecord) (*domain.Book, error) {
+	b, err := domain.NewBook(port, good)
+	if err != nil {
+		return nil, err
+	}
+	for i, r := range recs {
+		if r.Port != port || r.Epoch != epoch || r.Good != good {
+			return nil, fmt.Errorf("record %d is for %s/%d/%s, not %s/%d/%s", i, r.Port, r.Epoch, r.Good, port, epoch, good)
+		}
+		var got []domain.Event
+		switch {
+		case r.Place != nil && r.Cancel == nil:
+			got = b.Place(*r.Place)
+		case r.Cancel != nil && r.Place == nil:
+			got = b.Cancel(*r.Cancel)
+		default:
+			return nil, fmt.Errorf("record %d: need exactly one command", i)
+		}
+		if len(got) != len(r.Events) {
+			return nil, fmt.Errorf("record %d: replay produced %d events, log has %d", i, len(got), len(r.Events))
+		}
+		for j := range got {
+			if got[j] != r.Events[j] {
+				return nil, fmt.Errorf("record %d event %d: replay %v, log %v", i, j, got[j], r.Events[j])
+			}
+		}
+	}
+	return b, nil
+}
+
+// Book returns good's book for read-only inspection by tests and audits.
+func (x *Exchange) Book(good domain.Asset) *domain.Book {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.books[good]
 }
