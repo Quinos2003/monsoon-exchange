@@ -121,8 +121,8 @@ func TestTradeOverWebSocket(t *testing.T) {
 	}
 
 	ravi.send(ws.Inbound{Type: "place", ReqID: "3", Good: "RICE", COID: "big", Side: "buy", OrderType: "limit", Price: 1_000_000, Qty: 1000})
-	if e := ravi.next(ws.TypeError); e["code"] != ws.CodeFunds || e["reqId"] != "3" {
-		t.Fatalf("got %v", e)
+	if a := ravi.next(ws.TypeAck); a["reqId"] != "3" || a["events"].([]any)[0].(map[string]any)["reason"] != "insufficient-funds" {
+		t.Fatalf("got %v", a)
 	}
 	ravi.send(ws.Inbound{Type: "launch", ReqID: "4"})
 	if e := ravi.next(ws.TypeError); e["code"] != ws.CodeBadRequest {
