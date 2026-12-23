@@ -15,16 +15,25 @@ export interface EngineEvent {
   price?: number;
   qty?: number;
   reason?: string;
-  maker?: string;
   replayed?: boolean;
 }
 
 export type Outbound =
-  | { type: "welcome"; player: string; port: string; goods: string[] }
+  | { type: "welcome"; player: string; secret?: string; port: string; goods: string[] }
   | { type: "balances"; spendable: Record<string, number>; held: Record<string, number> }
   | { type: "book"; good: string; bids: Level[]; asks: Level[] }
   | { type: "ack"; reqId: string; events: EngineEvent[] }
   | { type: "trade"; good: string; seq: number; price: number; qty: number; side: "buy" | "sell" }
+  | {
+      type: "fill";
+      good: string;
+      seq: number;
+      orderId: number;
+      side: "buy" | "sell";
+      price: number;
+      qty: number;
+      remaining: number;
+    }
   | { type: "error"; reqId?: string; code: string; message: string };
 
 export interface PlaceMsg {
@@ -46,7 +55,8 @@ export interface CancelMsg {
   orderId: number;
 }
 
-export type Inbound = { type: "hello"; player: string } | PlaceMsg | CancelMsg;
+/** hello without a secret registers a new name; with one it logs in. */
+export type Inbound = { type: "hello"; player: string; secret?: string } | PlaceMsg | CancelMsg;
 
 /** A thin socket wrapper that reconnects are left to the caller for. */
 export class Connection {
@@ -62,6 +72,9 @@ export class Connection {
       this.ws.addEventListener("open", () => resolve(), { once: true });
       this.ws.addEventListener("error", () => reject(new Error("connection failed")), { once: true });
     });
+  }
+  close(): void {
+    this.ws.close();
   }
   send(m: Inbound): void {
     this.ws.send(JSON.stringify(m));
