@@ -112,6 +112,8 @@ func TestCheckOnSyntheticTree(t *testing.T) {
 		"internal/adapters/inbound/ws/ws.go":  "package ws\nimport _ \"" + outbound + "/memory\"\n",
 		"internal/adapters/outbound/pg/pg.go": "package pg\nimport \"time\"\nvar _ = time.Now()\nvar f float64 = 1.5\nvar _ = f\n",
 		"node_modules/x/x.go":                 "package x\nimport _ \"net\"\n",
+		".git/hooks/h.go":                     "package hooks\nimport _ \"net\"\n",
+		"internal/core/domain/.cache/c.go":    "package cache\nimport _ \"net\"\n",
 		"client/src/x.go":                     "package x\nimport _ \"net\"\n",
 	})
 
