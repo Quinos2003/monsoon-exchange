@@ -51,6 +51,45 @@ func (f *fakeStore) AccountBalances(context.Context, domain.AccountID) (map[doma
 
 func (f *fakeStore) Snapshot(context.Context) (ports.LedgerSnapshot, error) { return f.snap, nil }
 
+// retryOnce aborts the first transaction as retryable.
+type retryOnce struct {
+	fakeStore
+	aborted bool
+}
+
+func (r *retryOnce) InTx(ctx context.Context, fn func(ports.LedgerTx) error) error {
+	if !r.aborted {
+		r.aborted = true
+		return ports.ErrRetryable
+	}
+	return fn(r)
+}
+
+func TestPostRetriesRetryableAborts(t *testing.T) {
+	r := &retryOnce{}
+	rec, err := NewLedger(r).Post(context.Background(), "a", mintAsha)
+	if err != nil || rec.Seq != 42 || r.appends != 1 {
+		t.Fatalf("receipt %+v, err %v, appends %d", rec, err, r.appends)
+	}
+}
+
+type alwaysRetryable struct{ fakeStore }
+
+func (a *alwaysRetryable) InTx(context.Context, func(ports.LedgerTx) error) error {
+	a.appends++
+	return ports.ErrRetryable
+}
+
+func TestPostGivesUpAfterRepeatedRetryables(t *testing.T) {
+	a := &alwaysRetryable{}
+	if _, err := NewLedger(a).Post(context.Background(), "a", mintAsha); !errors.Is(err, ErrContention) {
+		t.Fatalf("want ErrContention, got %v", err)
+	}
+	if a.appends != maxAttempts {
+		t.Fatalf("%d attempts, want %d", a.appends, maxAttempts)
+	}
+}
+
 // alwaysDup loses every race and never shows the winner, as a broken store
 // would.
 type alwaysDup struct{ fakeStore }

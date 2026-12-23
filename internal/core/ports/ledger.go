@@ -16,6 +16,10 @@ var (
 	// delta would leave a balance that may not go negative below zero. It is
 	// a backstop: the service checks first under the same locks.
 	ErrNegativeBalance = errors.New("balance would go negative")
+	// ErrRetryable marks a transaction the store aborted for reasons that a
+	// fresh attempt can fix: serialization failure, deadlock, lock timeout.
+	// Nothing was committed.
+	ErrRetryable = errors.New("transaction aborted, retry")
 )
 
 // StoredEntry is what the store remembers about a committed entry for
