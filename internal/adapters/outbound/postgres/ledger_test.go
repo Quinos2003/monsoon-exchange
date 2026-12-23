@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -16,8 +17,12 @@ import (
 )
 
 // DatabaseURLEnv names the Postgres URL used by these tests. Start one with
-// scripts/test-postgres.sh. Tests skip when it is unset.
-const DatabaseURLEnv = "MONSOON_TEST_DATABASE_URL"
+// scripts/test-postgres.sh. Tests skip when it is unset, unless
+// RequireEnv is "1", in which case they fail.
+const (
+	DatabaseURLEnv = "MONSOON_TEST_DATABASE_URL"
+	RequireEnv     = "MONSOON_REQUIRE_POSTGRES"
+)
 
 var schemaSeq atomic.Int64
 
@@ -25,8 +30,21 @@ var schemaSeq atomic.Int64
 // dropped when the test ends.
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
+	pool := emptySchemaPool(t)
+	if err := Migrate(context.Background(), pool); err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
+// emptySchemaPool returns a pool confined to a fresh, empty schema.
+func emptySchemaPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
 	url := os.Getenv(DatabaseURLEnv)
 	if url == "" {
+		if os.Getenv(RequireEnv) == "1" {
+			t.Fatalf("%s=1 but %s is not set", RequireEnv, DatabaseURLEnv)
+		}
 		t.Skipf("%s not set; run scripts/test-postgres.sh", DatabaseURLEnv)
 	}
 	ctx := context.Background()
@@ -51,9 +69,6 @@ func testPool(t *testing.T) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
 	return pool
 }
 
@@ -163,5 +178,90 @@ func TestNegativeDeltaRejectedAndRolledBack(t *testing.T) {
 	})
 	if !errors.Is(err, ports.ErrNegativeBalance) {
 		t.Fatalf("constraint backstop: want ErrNegativeBalance, got %v", err)
+	}
+}
+
+// TestConcurrentMigrate is the regression for racing CREATE TABLE IF NOT
+// EXISTS on an empty schema.
+func TestConcurrentMigrate(t *testing.T) {
+	for round := 0; round < 5; round++ {
+		pool := emptySchemaPool(t)
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Go(func() {
+				if err := Migrate(ctx, pool); err != nil {
+					t.Errorf("round %d: %v", round, err)
+				}
+			})
+		}
+		wg.Wait()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("round %d: %d migrations recorded, %v", round, n, err)
+		}
+	}
+}
+
+// TestOtherUniqueViolationIsNotDuplicateKey posts a duplicate posting
+// directly: it violates the postings primary key, not the entry key, and
+// must not be mistaken for an idempotency race.
+func TestOtherUniqueViolationIsNotDuplicateKey(t *testing.T) {
+	s := NewLedgerStore(testPool(t))
+	e := domain.JournalEntry{IdempotencyKey: "dup", Kind: domain.EntryMint, Postings: []domain.Posting{
+		{Account: domain.Mint, Asset: domain.Coin, Amount: -2},
+		{Account: asha, Asset: domain.Coin, Amount: 1},
+		{Account: asha, Asset: domain.Coin, Amount: 1},
+	}}
+	err := s.InTx(ctx, func(tx ports.LedgerTx) error {
+		_, err := tx.AppendEntry(ctx, "a", e, "fp", nil)
+		return err
+	})
+	if err == nil || errors.Is(err, ports.ErrDuplicateKey) {
+		t.Fatalf("want a non-duplicate-key error, got %v", err)
+	}
+}
+
+// TestLockTimeoutIsRetryable holds a balance row lock in one transaction
+// and checks a post that needs it gives up as ErrRetryable.
+func TestLockTimeoutIsRetryable(t *testing.T) {
+	pool := testPool(t)
+	s := NewLedgerStore(pool)
+	if err := appendDirect(s, "a", mint("seed", 5)); err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Rollback(ctx) //nolint:errcheck
+	if _, err := blocker.Exec(ctx, `SELECT 1 FROM ledger_balances WHERE account = 'system:mint' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	err = s.InTx(ctx, func(tx ports.LedgerTx) error {
+		_, err := tx.LockBalances(ctx, []domain.BalanceKey{{Account: domain.Mint, Asset: domain.Coin}})
+		return err
+	})
+	if !errors.Is(err, ports.ErrRetryable) {
+		t.Fatalf("want ErrRetryable, got %v", err)
+	}
+}
+
+// TestUniqueViolationOnOtherEntryConstraint adds a second unique constraint
+// to ledger_entries in this test's schema, so a violation of it happens in
+// the same INSERT that ErrDuplicateKey is mapped from. Only the named
+// idempotency constraint may map to ErrDuplicateKey.
+func TestUniqueViolationOnOtherEntryConstraint(t *testing.T) {
+	pool := testPool(t)
+	if _, err := pool.Exec(ctx, `ALTER TABLE ledger_entries ADD CONSTRAINT test_kind_fp_unique UNIQUE (kind, fingerprint)`); err != nil {
+		t.Fatal(err)
+	}
+	s := NewLedgerStore(pool)
+	if err := appendDirect(s, "a", mint("k1", 5)); err != nil {
+		t.Fatal(err)
+	}
+	// Different key, same kind and fingerprint.
+	err := appendDirect(s, "a", mint("k2", 5))
+	if err == nil || errors.Is(err, ports.ErrDuplicateKey) {
+		t.Fatalf("want a non-duplicate-key error, got %v", err)
 	}
 }

@@ -7,7 +7,7 @@ CREATE TABLE ledger_entries (
     kind        TEXT        NOT NULL,
     fingerprint TEXT        NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (actor, idem_key)
+    CONSTRAINT ledger_entries_actor_key_unique UNIQUE (actor, idem_key)
 );
 
 CREATE TABLE ledger_postings (
