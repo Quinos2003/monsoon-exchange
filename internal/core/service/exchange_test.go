@@ -76,7 +76,11 @@ func newTestExchange() (*Exchange, *mapLedger) {
 		l.fund(p, domain.Coin, 10_000)
 		l.fund(p, domain.Rice, 100)
 	}
-	return NewExchange("kaveri", l, []domain.Asset{domain.Rice}), l
+	x, err := NewExchange("kaveri", l, []domain.Asset{domain.Rice})
+	if err != nil {
+		panic(err)
+	}
+	return x, l
 }
 
 func mustPlace(t *testing.T, x *Exchange, cmd domain.PlaceOrder) []domain.Event {
@@ -191,6 +195,13 @@ func TestReplayedOrderMovesNothing(t *testing.T) {
 	if _, err := x.Place(bg, domain.Rice, limitOrder("asha", "b1", domain.Buy, 121, 10)); !errors.Is(err, domain.ErrIdempotencyConflict) {
 		t.Fatalf("conflicting resubmit: %v", err)
 	}
+	// Same cost, different command: the reservation replays, the engine
+	// rejects the reuse, and nothing moves.
+	evs := mustPlace(t, x, limitOrder("asha", "b1", domain.Buy, 240, 5))
+	if evs[0].Reason != domain.RejectReuse || l.get(domain.HoldAccount, "asha", domain.Coin) != 1200 {
+		t.Fatalf("got %v, hold %d", evs, l.get(domain.HoldAccount, "asha", domain.Coin))
+	}
+	checkHolds(t, x, l)
 }
 
 func TestSettlementFailureHalts(t *testing.T) {
@@ -202,6 +213,12 @@ func TestSettlementFailureHalts(t *testing.T) {
 	}
 	if _, err := x.Place(bg, domain.Rice, limitOrder("asha", "b2", domain.Buy, 90, 1)); !errors.Is(err, ErrHalted) {
 		t.Fatalf("exchange kept running: %v", err)
+	}
+}
+
+func TestNewExchangeRejectsCoinMarket(t *testing.T) {
+	if _, err := NewExchange("kaveri", newMapLedger(), []domain.Asset{domain.Coin}); err == nil {
+		t.Fatal("coin market accepted")
 	}
 }
 
@@ -222,7 +239,10 @@ func TestRandomTradingConservesAndBalancesHolds(t *testing.T) {
 		l.fund(p, domain.Coin, 50_000)
 		l.fund(p, domain.Rice, 300)
 	}
-	x := NewExchange("kaveri", l, []domain.Asset{domain.Rice})
+	x, err := NewExchange("kaveri", l, []domain.Asset{domain.Rice})
+	if err != nil {
+		t.Fatal(err)
+	}
 	r := rand.New(rand.NewPCG(5, 8))
 	var ids []uint64
 	trades := 0

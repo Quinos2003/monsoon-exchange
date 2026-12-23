@@ -53,7 +53,7 @@ type orderRef struct {
 }
 
 // NewExchange opens a book for each good at port.
-func NewExchange(port string, ledger ports.Ledger, goods []domain.Asset) *Exchange {
+func NewExchange(port string, ledger ports.Ledger, goods []domain.Asset) (*Exchange, error) {
 	x := &Exchange{
 		port:     port,
 		actor:    "exchange:" + port,
@@ -62,9 +62,13 @@ func NewExchange(port string, ledger ports.Ledger, goods []domain.Asset) *Exchan
 		reserved: map[orderRef]*reservation{},
 	}
 	for _, g := range goods {
-		x.books[g] = domain.NewBook(port, g)
+		b, err := domain.NewBook(port, g)
+		if err != nil {
+			return nil, err
+		}
+		x.books[g] = b
 	}
-	return x
+	return x, nil
 }
 
 // Port returns the port this exchange serves.
@@ -83,9 +87,12 @@ func (x *Exchange) book(good domain.Asset) (*domain.Book, error) {
 
 // Place reserves funds for cmd, runs it through good's book and settles the
 // resulting trades. A repeated ClientOrderID replays both the reservation
-// and the engine acknowledgement, so nothing moves twice. If the
-// reservation fails (for example ErrInsufficientFunds) the engine never sees
-// the command.
+// and the engine acknowledgement, so nothing moves twice; Replayed events
+// are acknowledgements for the caller and must not be published. If the
+// reservation fails (for example ErrInsufficientFunds, or
+// ErrIdempotencyConflict for a reused id with a different cost) the engine
+// never sees the command. Only qty*price actually traded moves to sellers;
+// the rest of a reservation is released.
 func (x *Exchange) Place(ctx context.Context, good domain.Asset, cmd domain.PlaceOrder) ([]domain.Event, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -113,7 +120,9 @@ func (x *Exchange) Place(ctx context.Context, good domain.Asset, cmd domain.Plac
 		return nil, err
 	}
 	evs := b.Place(cmd)
-	if len(evs) == 1 && evs[0].Replayed {
+	if len(evs) == 1 && (evs[0].Replayed || evs[0].Reason == domain.RejectReuse) {
+		// Replay, or a reused id whose different command happened to cost
+		// the same: the reservation replayed too, so nothing to settle.
 		return evs, nil
 	}
 	if evs[0].Kind == domain.EvAccepted {
