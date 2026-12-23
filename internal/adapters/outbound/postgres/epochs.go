@@ -23,7 +23,7 @@ var _ ports.EpochStore = (*EpochStore)(nil)
 // NewEpochStore returns a store using pool. Run Migrate first.
 func NewEpochStore(pool *pgxpool.Pool) *EpochStore { return &EpochStore{pool: pool} }
 
-const portLockKey = `hashtext('monsoon-exchange:' || current_schema() || ':' || $1)`
+const portLockKey = `hashtextextended('monsoon-exchange:' || current_schema() || ':' || $1, 0)`
 
 // Acquire implements ports.EpochStore.
 func (s *EpochStore) Acquire(ctx context.Context, port string) (ports.EpochLease, error) {
@@ -49,13 +49,36 @@ func (s *EpochStore) Acquire(ctx context.Context, port string) (ports.EpochLease
 		conn.Release()
 		return ports.EpochLease{}, err
 	}
-	var once sync.Once
-	return ports.EpochLease{Epoch: epoch, Release: func() {
-		once.Do(func() {
+	// The lease connection is not safe for concurrent use, so Alive and
+	// Release share a lock.
+	var mu sync.Mutex
+	released := false
+	return ports.EpochLease{
+		Epoch: epoch,
+		Alive: func(ctx context.Context) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if released {
+				return ports.ErrLeaseLost
+			}
+			// The lock lives as long as this session; if the session is
+			// gone, so is the lock.
+			if err := conn.Ping(ctx); err != nil {
+				return fmt.Errorf("%w: %v", ports.ErrLeaseLost, err)
+			}
+			return nil
+		},
+		Release: func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if released {
+				return
+			}
+			released = true
 			if _, err := conn.Exec(context.Background(), `SELECT pg_advisory_unlock(`+portLockKey+`)`, port); err != nil {
 				_ = conn.Conn().Close(context.Background())
 			}
 			conn.Release()
-		})
-	}}, nil
+		},
+	}, nil
 }

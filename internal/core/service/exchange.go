@@ -145,6 +145,14 @@ func (x *Exchange) releaseAllHolds(ctx context.Context) error {
 
 // post writes e, retrying transient failures, and treats a replay as an
 // error: every key this exchange writes must be new.
+//
+// Only ErrRetryable and ErrContention are retried: the store guarantees
+// nothing committed. Errors with an unknown outcome (a lost connection) are
+// not retried; with epoch-scoped keys a post that committed but was not
+// acknowledged would come back Replayed and fail as ErrUnexpectedReplay
+// anyway, so halting is the correct response. Worst case a post stalls for
+// settleAttempts x the ledger's own attempts x the store's lock timeout
+// (5 x 3 x 3s, about 45s on Postgres) while holding the exchange lock.
 func (x *Exchange) post(ctx context.Context, e domain.JournalEntry) error {
 	var err error
 	for range settleAttempts {
@@ -160,9 +168,14 @@ func (x *Exchange) post(ctx context.Context, e domain.JournalEntry) error {
 	return err
 }
 
-func (x *Exchange) book(good domain.Asset) (*domain.Book, error) {
+// book returns good's book after checking the exchange may still act: not
+// halted and still the port's only exchange.
+func (x *Exchange) book(ctx context.Context, good domain.Asset) (*domain.Book, error) {
 	if x.halted != nil {
-		return nil, fmt.Errorf("%w: %v", ErrHalted, x.halted)
+		return nil, fmt.Errorf("%w: %w", ErrHalted, x.halted)
+	}
+	if err := x.lease.Alive(ctx); err != nil {
+		return nil, x.halt(fmt.Errorf("%w: %v", ports.ErrLeaseLost, err))
 	}
 	b, ok := x.books[good]
 	if !ok {
@@ -181,11 +194,14 @@ func (x *Exchange) book(good domain.Asset) (*domain.Book, error) {
 // published. If the reservation fails for lack of funds the result is an
 // unsequenced Rejected event with reason insufficient-funds and the engine
 // never sees the command. Ledger work is not cancellable by ctx once begun.
+//
+// Events returned together with a non-nil error must not be published: the
+// engine may have matched while settlement failed and the exchange halted.
 func (x *Exchange) Place(ctx context.Context, good domain.Asset, cmd domain.PlaceOrder) ([]domain.Event, error) {
 	ctx = context.WithoutCancel(ctx)
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	b, err := x.book(good)
+	b, err := x.book(ctx, good)
 	if err != nil {
 		return nil, err
 	}
@@ -225,12 +241,13 @@ func (x *Exchange) Place(ctx context.Context, good domain.Asset, cmd domain.Plac
 	return evs, x.settle(ctx, good, b, evs)
 }
 
-// Cancel cancels a resting order and releases its reservation.
+// Cancel cancels a resting order and releases its reservation. As with
+// Place, events returned with a non-nil error must not be published.
 func (x *Exchange) Cancel(ctx context.Context, good domain.Asset, cmd domain.CancelOrder) ([]domain.Event, error) {
 	ctx = context.WithoutCancel(ctx)
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	b, err := x.book(good)
+	b, err := x.book(ctx, good)
 	if err != nil {
 		return nil, err
 	}
@@ -347,7 +364,7 @@ func (x *Exchange) record(ctx context.Context, rec ports.MarketRecord) error {
 
 func (x *Exchange) halt(err error) error {
 	x.halted = err
-	return fmt.Errorf("%w: %v", ErrHalted, err)
+	return fmt.Errorf("%w: %w", ErrHalted, err)
 }
 
 // Depth returns up to n levels per side of good's book.

@@ -11,7 +11,7 @@ import (
 type EpochStore struct {
 	mu   sync.Mutex
 	last map[string]int64
-	held map[string]bool
+	held map[string]int64 // port -> epoch of the live lease
 }
 
 var _ ports.EpochStore = (*EpochStore)(nil)
@@ -21,19 +21,37 @@ func (s *EpochStore) Acquire(_ context.Context, port string) (ports.EpochLease, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.last == nil {
-		s.last, s.held = map[string]int64{}, map[string]bool{}
+		s.last, s.held = map[string]int64{}, map[string]int64{}
 	}
-	if s.held[port] {
+	if _, busy := s.held[port]; busy {
 		return ports.EpochLease{}, ports.ErrPortBusy
 	}
-	s.held[port] = true
 	s.last[port]++
-	var once sync.Once
-	return ports.EpochLease{Epoch: s.last[port], Release: func() {
-		once.Do(func() {
+	epoch := s.last[port]
+	s.held[port] = epoch
+	return ports.EpochLease{
+		Epoch: epoch,
+		Alive: func(context.Context) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			s.held[port] = false
-		})
-	}}, nil
+			if s.held[port] != epoch {
+				return ports.ErrLeaseLost
+			}
+			return nil
+		},
+		Release: func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.held[port] == epoch {
+				delete(s.held, port)
+			}
+		},
+	}, nil
+}
+
+// Revoke ends port's live lease as if its holder had died. Test hook.
+func (s *EpochStore) Revoke(port string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.held, port)
 }

@@ -9,6 +9,7 @@ import (
 
 func TestExchangeContract(t *testing.T) {
 	exchangecontract.Run(t, func(t *testing.T) exchangecontract.Harness {
-		return exchangecontract.Harness{Store: memory.NewLedgerStore(), Epochs: &memory.EpochStore{}}
+		epochs := &memory.EpochStore{}
+		return exchangecontract.Harness{Store: memory.NewLedgerStore(), Epochs: epochs, RevokeLease: epochs.Revoke}
 	})
 }

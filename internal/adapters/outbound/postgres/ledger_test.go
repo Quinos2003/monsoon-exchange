@@ -272,7 +272,8 @@ func TestUniqueViolationOnOtherEntryConstraint(t *testing.T) {
 func TestExchangeContract(t *testing.T) {
 	exchangecontract.Run(t, func(t *testing.T) exchangecontract.Harness {
 		pool := testPool(t)
-		return exchangecontract.Harness{Store: NewLedgerStore(pool), Epochs: NewEpochStore(pool)}
+		return exchangecontract.Harness{Store: NewLedgerStore(pool), Epochs: NewEpochStore(pool),
+			RevokeLease: func(port string) { terminateLeaseHolder(t, pool, port) }}
 	})
 }
 
@@ -302,5 +303,18 @@ func TestEpochLeaseSurvivesOnlyItsSession(t *testing.T) {
 	defer lb.Release()
 	if lb.Epoch != la.Epoch+1 {
 		t.Fatalf("epoch %d after %d", lb.Epoch, la.Epoch)
+	}
+}
+
+// terminateLeaseHolder kills the backend holding port's advisory lock in
+// this schema, as a database failover or idle-session reaper would.
+func terminateLeaseHolder(t *testing.T, pool *pgxpool.Pool, port string) {
+	t.Helper()
+	var n int
+	err := pool.QueryRow(ctx, `SELECT count(pg_terminate_backend(pid)) FROM pg_locks
+		WHERE locktype = 'advisory' AND granted
+		AND ((classid::bigint << 32) | objid::bigint) = `+portLockKey, port).Scan(&n)
+	if err != nil || n != 1 {
+		t.Fatalf("terminated %d lease holders, err %v", n, err)
 	}
 }
