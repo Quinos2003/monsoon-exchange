@@ -301,3 +301,33 @@ func (g *Gateway) sendBalances(ctx context.Context, player string) {
 		}
 	}
 }
+
+// publishingMarket forwards to the gateway's market and publishes the
+// results, so commands from other inbound adapters (bots) reach clients.
+type publishingMarket struct{ g *Gateway }
+
+// Market returns a Market whose commands are published to connected
+// clients like those placed over WebSocket.
+func (g *Gateway) Market() Market { return publishingMarket{g} }
+
+func (m publishingMarket) Port() string { return m.g.market.Port() }
+
+func (m publishingMarket) Place(ctx context.Context, good domain.Asset, cmd domain.PlaceOrder) ([]domain.Event, error) {
+	evs, err := m.g.market.Place(ctx, good, cmd)
+	if err == nil {
+		m.g.publish(ctx, good, cmd.Player, evs)
+	}
+	return evs, err
+}
+
+func (m publishingMarket) Cancel(ctx context.Context, good domain.Asset, cmd domain.CancelOrder) ([]domain.Event, error) {
+	evs, err := m.g.market.Cancel(ctx, good, cmd)
+	if err == nil {
+		m.g.publish(ctx, good, cmd.Player, evs)
+	}
+	return evs, err
+}
+
+func (m publishingMarket) Depth(good domain.Asset, n int) (bids, asks []domain.DepthLevel, err error) {
+	return m.g.market.Depth(good, n)
+}
