@@ -14,14 +14,15 @@ var (
 	// ErrReconciliation reports that the books do not balance.
 	ErrReconciliation = errors.New("ledger reconciliation failed")
 	// ErrContention reports that a post kept losing races for its
-	// idempotency key and gave up. It indicates a store bug or extreme load.
-	ErrContention = errors.New("ledger post gave up after repeated key races")
+	// idempotency key, or kept being aborted as retryable, and gave up.
+	ErrContention = errors.New("ledger post gave up after repeated conflicts")
 	// ErrInvalidActor rejects posts without a usable actor.
 	ErrInvalidActor = errors.New("invalid ledger actor")
 )
 
-// maxAttempts bounds retries after ErrDuplicateKey. One retry normally
-// suffices: the second attempt sees the committed entry.
+// maxAttempts bounds retries after ErrDuplicateKey or ErrRetryable. One
+// retry normally suffices: the second attempt sees the committed entry or
+// no longer collides.
 const maxAttempts = 3
 
 // Ledger posts balanced journal entries with idempotency and overdraft
@@ -50,7 +51,7 @@ func (l *Ledger) Post(ctx context.Context, actor string, e domain.JournalEntry) 
 	fp := e.Fingerprint()
 	for range maxAttempts {
 		r, err := l.post(ctx, actor, e, fp, deltas)
-		if !errors.Is(err, ports.ErrDuplicateKey) {
+		if !errors.Is(err, ports.ErrDuplicateKey) && !errors.Is(err, ports.ErrRetryable) {
 			return r, err
 		}
 	}
