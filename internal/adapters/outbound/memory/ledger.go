@@ -4,6 +4,7 @@ package memory
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
@@ -14,17 +15,20 @@ import (
 // serialised by a single lock and buffer their writes until commit.
 type LedgerStore struct {
 	mu       sync.RWMutex
-	byKey    map[string]ports.StoredEntry
+	byKey    map[entryKey]ports.StoredEntry
 	journal  []domain.JournalEntry
 	balances map[domain.BalanceKey]int64
+	failNext error
 }
+
+type entryKey struct{ actor, key string }
 
 var _ ports.LedgerStore = (*LedgerStore)(nil)
 
 // NewLedgerStore returns an empty store.
 func NewLedgerStore() *LedgerStore {
 	return &LedgerStore{
-		byKey:    map[string]ports.StoredEntry{},
+		byKey:    map[entryKey]ports.StoredEntry{},
 		balances: map[domain.BalanceKey]int64{},
 	}
 }
@@ -36,6 +40,7 @@ type ledgerTx struct {
 }
 
 type pending struct {
+	k  entryKey
 	e  domain.JournalEntry
 	se ports.StoredEntry
 }
@@ -52,7 +57,7 @@ func (s *LedgerStore) InTx(ctx context.Context, fn func(ports.LedgerTx) error) e
 		return err
 	}
 	for _, p := range tx.entries {
-		s.byKey[p.e.IdempotencyKey] = p.se
+		s.byKey[p.k] = p.se
 		s.journal = append(s.journal, clone(p.e))
 	}
 	for k, v := range tx.balances {
@@ -61,36 +66,50 @@ func (s *LedgerStore) InTx(ctx context.Context, fn func(ports.LedgerTx) error) e
 	return nil
 }
 
-func (tx *ledgerTx) EntryByKey(_ context.Context, key string) (ports.StoredEntry, bool, error) {
+func (tx *ledgerTx) EntryByKey(_ context.Context, actor, key string) (ports.StoredEntry, bool, error) {
+	k := entryKey{actor, key}
 	for _, p := range tx.entries {
-		if p.e.IdempotencyKey == key {
+		if p.k == k {
 			return p.se, true, nil
 		}
 	}
-	se, ok := tx.s.byKey[key]
+	se, ok := tx.s.byKey[k]
 	return se, ok, nil
+}
+
+func (tx *ledgerTx) balance(k domain.BalanceKey) int64 {
+	if v, ok := tx.balances[k]; ok {
+		return v
+	}
+	return tx.s.balances[k]
 }
 
 func (tx *ledgerTx) LockBalances(_ context.Context, keys []domain.BalanceKey) (map[domain.BalanceKey]int64, error) {
 	out := make(map[domain.BalanceKey]int64, len(keys))
 	for _, k := range keys {
-		if v, ok := tx.balances[k]; ok {
-			out[k] = v
-		} else {
-			out[k] = tx.s.balances[k]
-		}
+		out[k] = tx.balance(k)
 	}
 	return out, nil
 }
 
-func (tx *ledgerTx) AppendEntry(_ context.Context, e domain.JournalEntry, fp string, balances map[domain.BalanceKey]int64) (int64, error) {
-	if _, dup, _ := tx.EntryByKey(context.Background(), e.IdempotencyKey); dup {
+func (tx *ledgerTx) AppendEntry(ctx context.Context, actor string, e domain.JournalEntry, fp string, deltas []domain.Delta) (int64, error) {
+	if _, dup, _ := tx.EntryByKey(ctx, actor, e.IdempotencyKey); dup {
 		return 0, ports.ErrDuplicateKey
 	}
 	seq := int64(len(tx.s.journal) + len(tx.entries) + 1)
-	tx.entries = append(tx.entries, pending{e: e, se: ports.StoredEntry{Seq: seq, Fingerprint: fp}})
-	for k, v := range balances {
-		tx.balances[k] = v
+	tx.entries = append(tx.entries, pending{k: entryKey{actor, e.IdempotencyKey}, e: e, se: ports.StoredEntry{Seq: seq, Fingerprint: fp}})
+	if err := tx.s.failNext; err != nil {
+		// Simulates a crash between the journal insert and the balance
+		// update; InTx discards the buffered entry.
+		tx.s.failNext = nil
+		return 0, err
+	}
+	for _, d := range deltas {
+		v := tx.balance(d.Key) + d.Amount
+		if v < 0 && !d.MayGoNegative {
+			return 0, fmt.Errorf("%w: %s %s", ports.ErrNegativeBalance, d.Key.Account, d.Key.Asset)
+		}
+		tx.balances[d.Key] = v
 	}
 	return seq, nil
 }
@@ -115,36 +134,46 @@ func (s *LedgerStore) AccountBalances(_ context.Context, account domain.AccountI
 	return out, nil
 }
 
-// AllBalances implements ports.LedgerStore.
-func (s *LedgerStore) AllBalances(context.Context) (map[domain.BalanceKey]int64, error) {
+// Snapshot implements ports.LedgerStore under a single read lock.
+func (s *LedgerStore) Snapshot(context.Context) (ports.LedgerSnapshot, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make(map[domain.BalanceKey]int64, len(s.balances))
-	for k, v := range s.balances {
-		out[k] = v
+	snap := ports.LedgerSnapshot{
+		Balances:    make(map[domain.BalanceKey]int64, len(s.balances)),
+		PostingSums: map[domain.BalanceKey]int64{},
 	}
-	return out, nil
-}
-
-// PostingSums implements ports.LedgerStore.
-func (s *LedgerStore) PostingSums(context.Context) (map[domain.BalanceKey]int64, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := map[domain.BalanceKey]int64{}
+	for k, v := range s.balances {
+		snap.Balances[k] = v
+	}
 	for _, e := range s.journal {
 		for _, p := range e.Postings {
-			out[domain.BalanceKey{Account: p.Account, Asset: p.Asset}] += p.Amount
+			snap.PostingSums[domain.BalanceKey{Account: p.Account, Asset: p.Asset}] += p.Amount
 		}
 	}
-	return out, nil
+	return snap, nil
 }
 
-// Corrupt overwrites a stored balance without a journal entry. It exists only
-// so tests can prove reconciliation catches drift.
+// Corrupt overwrites a stored balance without a journal entry. Test hook
+// proving reconciliation catches drift.
 func (s *LedgerStore) Corrupt(key domain.BalanceKey, v int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.balances[key] = v
+}
+
+// FailNextAppend makes the next AppendEntry record its journal row and key
+// and then fail with err before touching balances. Test hook for atomicity.
+func (s *LedgerStore) FailNextAppend(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failNext = err
+}
+
+// JournalLen returns the number of committed entries. Test hook.
+func (s *LedgerStore) JournalLen() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.journal)
 }
 
 func clone(e domain.JournalEntry) domain.JournalEntry {
