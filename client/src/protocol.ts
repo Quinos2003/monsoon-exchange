@@ -1,0 +1,69 @@
+// Mirrors internal/adapters/inbound/ws/protocol.go.
+
+export interface Level {
+  price: number;
+  qty: number;
+  orders: number;
+}
+
+export interface EngineEvent {
+  seq: number;
+  kind: "accepted" | "rejected" | "trade" | "rested" | "cancelled";
+  orderId?: number;
+  coid?: string;
+  side?: "buy" | "sell";
+  price?: number;
+  qty?: number;
+  reason?: string;
+  maker?: string;
+  replayed?: boolean;
+}
+
+export type Outbound =
+  | { type: "welcome"; player: string; port: string; goods: string[] }
+  | { type: "balances"; spendable: Record<string, number>; held: Record<string, number> }
+  | { type: "book"; good: string; bids: Level[]; asks: Level[] }
+  | { type: "ack"; reqId: string; events: EngineEvent[] }
+  | { type: "trade"; good: string; seq: number; price: number; qty: number; side: "buy" | "sell" }
+  | { type: "error"; reqId?: string; code: string; message: string };
+
+export interface PlaceMsg {
+  type: "place";
+  reqId: string;
+  good: string;
+  coid: string;
+  side: "buy" | "sell";
+  orderType: "limit" | "market";
+  price?: number;
+  qty: number;
+  budget?: number;
+}
+
+export interface CancelMsg {
+  type: "cancel";
+  reqId: string;
+  good: string;
+  orderId: number;
+}
+
+export type Inbound = { type: "hello"; player: string } | PlaceMsg | CancelMsg;
+
+/** A thin socket wrapper that reconnects are left to the caller for. */
+export class Connection {
+  private ws: WebSocket;
+  constructor(url: string, onMessage: (m: Outbound) => void, onClose: () => void) {
+    this.ws = new WebSocket(url);
+    this.ws.addEventListener("message", (ev) => onMessage(JSON.parse(String(ev.data)) as Outbound));
+    this.ws.addEventListener("close", onClose);
+  }
+  opened(): Promise<void> {
+    if (this.ws.readyState === WebSocket.OPEN) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      this.ws.addEventListener("open", () => resolve(), { once: true });
+      this.ws.addEventListener("error", () => reject(new Error("connection failed")), { once: true });
+    });
+  }
+  send(m: Inbound): void {
+    this.ws.send(JSON.stringify(m));
+  }
+}
