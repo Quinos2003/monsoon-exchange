@@ -55,41 +55,74 @@ type PlaceOrder struct {
 	Budget        int64 // market buy only: most coin to spend
 }
 
-// Validate checks the command's fields.
-func (p PlaceOrder) Validate() error {
-	bad := func(why string) error { return fmt.Errorf("%w: %s", ErrInvalidOrder, why) }
+// Reject reason codes. Rejected events carry one of these, never free text.
+const (
+	RejectPlayer        = "invalid-player"
+	RejectClientOrderID = "invalid-client-order-id"
+	RejectSide          = "invalid-side"
+	RejectQty           = "invalid-qty"
+	RejectPrice         = "invalid-price"
+	RejectBudget        = "invalid-budget"
+	RejectType          = "invalid-type"
+	// RejectReuse: a client order id was reused with a different command.
+	RejectReuse = "client-order-id-reuse"
+)
+
+// Check returns the reject code for an invalid command, or "".
+func (p PlaceOrder) Check() string {
 	switch {
 	case !ValidName(p.Player):
-		return bad("invalid player")
+		return RejectPlayer
 	case p.ClientOrderID == "" || len(p.ClientOrderID) > 64:
-		return bad("client order id must be 1-64 bytes")
+		return RejectClientOrderID
 	case p.Side != Buy && p.Side != Sell:
-		return bad("unknown side")
+		return RejectSide
 	case p.Qty <= 0 || p.Qty > MaxQty:
-		return bad("qty out of range")
+		return RejectQty
 	}
 	switch p.Type {
 	case Limit:
 		if p.Price <= 0 || p.Price > MaxPrice {
-			return bad("price out of range")
+			return RejectPrice
 		}
 		if p.Budget != 0 {
-			return bad("budget is for market buys only")
+			return RejectBudget
 		}
 	case Market:
 		if p.Price != 0 {
-			return bad("market orders carry no price")
+			return RejectPrice
 		}
 		if p.Side == Buy && (p.Budget <= 0 || p.Budget > MaxPrice*MaxQty) {
-			return bad("market buy needs a budget in range")
+			return RejectBudget
 		}
 		if p.Side == Sell && p.Budget != 0 {
-			return bad("budget is for market buys only")
+			return RejectBudget
 		}
 	default:
-		return bad("unknown order type")
+		return RejectType
+	}
+	return ""
+}
+
+// Validate wraps Check as an error matching ErrInvalidOrder.
+func (p PlaceOrder) Validate() error {
+	if code := p.Check(); code != "" {
+		return fmt.Errorf("%w: %s", ErrInvalidOrder, code)
 	}
 	return nil
+}
+
+// rejection builds the Rejected event for cmd, echoing only fields that
+// passed validation so oversized client input never reaches the tape.
+func (p PlaceOrder) rejection(code string) Event {
+	e := Event{Kind: EvRejected, Reason: code, Side: p.Side, Type: p.Type, Price: p.Price, Qty: p.Qty}
+	if ValidName(p.Player) {
+		e.Player = p.Player
+	}
+	if p.ClientOrderID != "" && len(p.ClientOrderID) <= 64 {
+		e.ClientOrderID = p.ClientOrderID
+	}
+	return e
 }
 
 // CancelOrder asks the engine to cancel Player's resting order OrderID.
