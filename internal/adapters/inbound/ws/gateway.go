@@ -94,6 +94,8 @@ type Gateway struct {
 	auth     Auth
 	goods    []domain.Asset
 	world    WorldService // nil until AttachWorld
+	guilds   GuildService // nil until AttachGuilds
+	tick     func() int64
 	cfg      Config
 	log      *slog.Logger
 	now      func() time.Time
@@ -305,6 +307,9 @@ func (g *Gateway) handle(ctx context.Context, c *client, in Inbound) {
 	case "raise", "steer", "attack", "dock":
 		g.raid(ctx, c, in)
 		return
+	case "guild-create", "guild-join", "guild-leave", "claim", "tax":
+		g.guild(ctx, c, in)
+		return
 	}
 	port, market, ok := g.market(in.Port)
 	if !ok {
@@ -404,6 +409,7 @@ func (g *Gateway) hello(ctx context.Context, c *client, in Inbound) {
 	g.mu.Unlock()
 	g.enqueue(c, welcome)
 	g.greetWorld(c)
+	g.greetGuild(ctx, c)
 	g.sendBalances(ctx, c.player)
 	for _, port := range g.ports {
 		for _, a := range g.goods {
