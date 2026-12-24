@@ -121,3 +121,70 @@ func TestFramesFollowInterest(t *testing.T) {
 		t.Fatalf("far got %s %+v", got, fm)
 	}
 }
+
+func (f *fakeWorld) RaiseBand(_ context.Context, owner, port string) (domain.Band, error) {
+	if f.err != nil {
+		return domain.Band{}, f.err
+	}
+	p, _ := domain.Coast().Port(port)
+	return domain.Band{ID: "band", Owner: owner, Pos: p.Pos, Target: p.Pos}, nil
+}
+
+func (f *fakeWorld) Steer(_ context.Context, owner string, to domain.Point) (domain.Band, error) {
+	return domain.Band{ID: "band", Owner: owner, Target: to}, f.err
+}
+
+func (f *fakeWorld) Attack(_ context.Context, tick int64, owner, caravan string) (service.RaidResult, error) {
+	if f.err != nil {
+		return service.RaidResult{}, f.err
+	}
+	return service.RaidResult{Victim: "asha", Hit: true, Roll: 3, Loot: map[domain.Asset]int64{domain.Rice: 5}, ReadyAt: tick + 20}, nil
+}
+
+func (f *fakeWorld) Dock(_ context.Context, _ int64, _ string) (string, map[domain.Asset]int64, error) {
+	return "kaveri", map[domain.Asset]int64{domain.Rice: 5}, f.err
+}
+
+func TestRaidCommands(t *testing.T) {
+	w := &fakeWorld{}
+	g := worldGateway(t, w)
+	asha, _ := register(t, g, "asha")
+	ravi, _ := register(t, g, "ravi")
+	drain(asha)
+	ctx := context.Background()
+	g.handle(ctx, ravi, Inbound{Type: "raise", ReqID: "1"})
+	if b := drain(ravi); types(b) != "[ws.BandMsg]" || b[0].(BandMsg).Owner != "ravi" {
+		t.Fatalf("raise %s", types(b))
+	}
+	g.handle(ctx, ravi, Inbound{Type: "raise", ReqID: "1", Port: "atlantis"})
+	if e := lastError(t, ravi); e.Code != CodeUnknownPort {
+		t.Fatalf("got %+v", e)
+	}
+	g.handle(ctx, ravi, Inbound{Type: "steer", ReqID: "2", X: 5, Y: 6})
+	if b := drain(ravi); b[0].(BandMsg).Target != (WorldPoint{5, 6}) {
+		t.Fatalf("steer %+v", b)
+	}
+	g.handle(ctx, ravi, Inbound{Type: "attack", ReqID: "3", Caravan: "c9"})
+	r := drain(ravi)
+	if got := types(r); got != "[ws.Raid]" || !r[0].(Raid).Hit || r[0].(Raid).Loot["RICE"] != 5 || r[0].(Raid).ReadyAt != 97 {
+		t.Fatalf("raid %s %+v", got, r)
+	}
+	if v := drain(asha); types(v) != "[ws.Raided]" || v[0].(Raided).By != "ravi" || v[0].(Raided).Caravan != "c9" {
+		t.Fatalf("victim got %s", types(v))
+	}
+	g.handle(ctx, ravi, Inbound{Type: "dock", ReqID: "4"})
+	if d := drain(ravi); types(d) != "[ws.Docked ws.Balances]" || d[0].(Docked).Cargo["RICE"] != 5 {
+		t.Fatalf("dock %s", types(d))
+	}
+	for err, code := range map[error]string{
+		service.ErrNoBand: CodeNoBand, service.ErrBandExists: CodeBandExists, service.ErrNotReady: CodeNotReady,
+		service.ErrOutOfRange: CodeOutOfRange, service.ErrUnknownCaravan: CodeUnknownCaravan,
+		service.ErrOwnCaravan: CodeOwnCaravan, service.ErrNotAtPort: CodeNotAtPort, domain.ErrInvalidBand: CodeBadRequest,
+	} {
+		w.err = err
+		g.handle(ctx, ravi, Inbound{Type: "attack", ReqID: "5", Caravan: "c9"})
+		if e := lastError(t, ravi); e.Code != code || codeMessages[code] == "" {
+			t.Errorf("%v: %+v", err, e)
+		}
+	}
+}
