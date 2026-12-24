@@ -1,0 +1,123 @@
+package ws
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
+	"github.com/Quinos2003/monsoon-exchange/internal/core/service"
+)
+
+type fakeWorld struct {
+	err  error
+	trip domain.Trip
+	got  map[domain.Asset]int64
+}
+
+func (fakeWorld) Map() domain.World { return domain.Coast() }
+func (fakeWorld) Now() int64        { return 77 }
+func (f *fakeWorld) Dispatch(_ context.Context, tick int64, owner, from, to string, cargo map[domain.Asset]int64) (domain.Trip, error) {
+	f.got = cargo
+	if f.err != nil {
+		return domain.Trip{}, f.err
+	}
+	route, err := domain.Coast().RouteBetween(from, to)
+	if err != nil {
+		return domain.Trip{}, err
+	}
+	f.trip = domain.Trip{Caravan: "c1", Owner: owner, Route: route, Depart: tick, Speed: 10, Cargo: cargo}
+	return f.trip, nil
+}
+
+func worldGateway(t *testing.T, w *fakeWorld) *Gateway {
+	g, _ := newTestGateway(&fakeMarket{})
+	g.AttachWorld(w)
+	return g
+}
+
+func TestHelloSendsMapAndDispatchLoads(t *testing.T) {
+	w := &fakeWorld{}
+	g := worldGateway(t, w)
+	c := newClient(g, "10.0.0.1")
+	g.handle(context.Background(), c, Inbound{Type: "hello", Player: "asha"})
+	msgs := drain(c)
+	if got := types(msgs); got != "[ws.Welcome ws.World ws.Balances ws.Book]" {
+		t.Fatalf("hello got %s", got)
+	}
+	if m := msgs[1].(World); len(m.Ports) != 5 || len(m.Routes) != 6 || m.TicksPerSecond != 20 {
+		t.Fatalf("map %+v", m)
+	}
+	g.handle(context.Background(), c, Inbound{Type: "dispatch", ReqID: "9", From: "kaveri", To: "saltmere", Cargo: map[string]int64{"RICE": 4}})
+	out := drain(c)
+	if got := types(out); got != "[ws.Dispatched ws.Balances]" {
+		t.Fatalf("dispatch got %s", got)
+	}
+	d := out[0].(Dispatched)
+	if d.ReqID != "9" || d.Caravan != "c1" || d.Depart != 77 || d.Arrive != w.trip.ArrivalTick() || w.got[domain.Rice] != 4 {
+		t.Fatalf("dispatched %+v", d)
+	}
+	for err, code := range map[error]string{
+		service.ErrUnknownPort:      CodeUnknownPort,
+		domain.ErrNoRoute:           CodeNoRoute,
+		domain.ErrInvalidTrip:       CodeBadCargo,
+		domain.ErrInsufficientFunds: CodeFunds,
+		errors.New("disk on fire"):  CodeInternal,
+	} {
+		w.err = err
+		g.handle(context.Background(), c, Inbound{Type: "dispatch", ReqID: "1", From: "kaveri", To: "saltmere"})
+		if e := lastError(t, c); e.Code != code {
+			t.Errorf("%v: got %+v", err, e)
+		}
+	}
+}
+
+func TestWorldCommandsNeedAWorld(t *testing.T) {
+	g, _ := newTestGateway(&fakeMarket{})
+	c, _ := register(t, g, "asha")
+	for _, typ := range []string{"dispatch", "watch"} {
+		g.handle(context.Background(), c, Inbound{Type: typ, ReqID: "1"})
+		if e := lastError(t, c); e.Code != CodeBadRequest {
+			t.Fatalf("%s: %+v", typ, e)
+		}
+	}
+}
+
+func TestFramesFollowInterest(t *testing.T) {
+	g := worldGateway(t, &fakeWorld{})
+	coast := domain.Coast()
+	near := newClient(g, "10.0.0.1")
+	far := newClient(g, "10.0.0.2")
+	g.handle(context.Background(), near, Inbound{Type: "hello", Player: "asha"})
+	g.handle(context.Background(), far, Inbound{Type: "hello", Player: "ravi"})
+	drain(near)
+	drain(far)
+	// ravi looks at the far east of the map.
+	g.handle(context.Background(), far, Inbound{Type: "watch", X: 190_000, Y: 10_000})
+	g.handle(context.Background(), far, Inbound{Type: "watch", X: -1, Y: 0})
+	if e := lastError(t, far); e.Code != CodeBadRequest {
+		t.Fatalf("off-map watch: %+v", e)
+	}
+	kaveri, _ := coast.Port("kaveri")
+	zone := coast.ZoneOf(kaveri.Pos)
+	route, _ := coast.RouteBetween("kaveri", "saltmere")
+	trip := domain.Trip{Caravan: "c1", Owner: "asha", Route: route, Speed: 10, Cargo: map[domain.Asset]int64{domain.Rice: 4}}
+	g.PublishFrame(context.Background(), service.Frame{Tick: 5, Zones: map[domain.ZoneID][]service.CaravanView{
+		zone: {{Caravan: "c1", Owner: "asha", From: "kaveri", To: "saltmere", Pos: kaveri.Pos}},
+	}, Arrivals: []domain.Trip{trip}})
+	nm := drain(near)
+	// No Balances: this gateway has no saltmere market.
+	if got := types(nm); got != "[ws.Caravans ws.Arrival]" {
+		t.Fatalf("near got %s", got)
+	}
+	if cs := nm[0].(Caravans); cs.Tick != 5 || len(cs.Caravans) != 1 || cs.Caravans[0].Pos.X != kaveri.Pos.X {
+		t.Fatalf("near caravans %+v", cs)
+	}
+	if a := nm[1].(Arrival); a.To != "saltmere" || a.Cargo["RICE"] != 4 {
+		t.Fatalf("arrival %+v", a)
+	}
+	fm := drain(far)
+	if got := types(fm); got != "[ws.Caravans]" || len(fm[0].(Caravans).Caravans) != 0 || len(fm[0].(Caravans).Zones) == 0 {
+		t.Fatalf("far got %s %+v", got, fm)
+	}
+}
