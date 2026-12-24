@@ -107,6 +107,34 @@ These hold at all times. Tests assert them; reconciliation checks them in produc
 | Domain | any registrar | ₹70 to ₹100 |
 | **Total** | | **₹1,200 to ₹1,800** |
 
+## Deploy
+
+Configs only; nothing here creates accounts or deploys. One game-server machine runs everything (gateway, five exchanges, world, bots); each port's exchange holds an exclusive lease, so do not scale it out.
+
+**Game server (Fly.io, `bom`).** `Dockerfile` builds a static binary into a distroless non-root image; `fly.toml` runs one always-on `shared-cpu-1x` machine with a `/healthz` check.
+
+```
+fly launch --no-deploy --copy-config      # once; keeps fly.toml
+fly secrets set DATABASE_URL='<Neon direct connection string>'
+fly deploy
+```
+
+**Postgres (Neon).** Create a project in an Indian or nearby region and use the **direct** connection string, not the pooled one: exchange leases are session advisory locks, which a transaction-mode pooler (PgBouncer) breaks. Migrations run at startup.
+
+**Client (Cloudflare Pages).** Connect the repo with build command `cd client && npm ci && npm run build`, output directory `client/dist`, and build variable `VITE_WS_URL=wss://<fly-app>.fly.dev/ws`. Then set `MONSOON_ORIGINS` in `fly.toml` to the Pages host (and any custom domain).
+
+**Environment.**
+
+| Variable | Where | Set to |
+|---|---|---|
+| `DATABASE_URL` | Fly secret | Neon direct connection string. Never commit it; locally it lives in the gitignored `.env`. |
+| `MONSOON_ADDR` | fly.toml | `0.0.0.0:8080` (Fly's proxy terminates TLS) |
+| `MONSOON_ORIGINS` | fly.toml | Pages host(s), e.g. `monsoon-exchange.pages.dev`; never `*` |
+| `MONSOON_FAUCET` | fly.toml | `1` to give each new player a starting purse |
+| `MONSOON_MAX_PLAYERS` | fly.toml | registration cap |
+| `MONSOON_BOTS` | fly.toml | `off` to stop the liquidity bots |
+| `VITE_WS_URL` | Pages build | the server's `wss://` URL |
+
 ## Local development
 
 ```
