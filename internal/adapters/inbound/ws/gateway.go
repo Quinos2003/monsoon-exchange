@@ -93,6 +93,7 @@ type Gateway struct {
 	accounts Accounts
 	auth     Auth
 	goods    []domain.Asset
+	world    WorldService // nil until AttachWorld
 	cfg      Config
 	log      *slog.Logger
 	now      func() time.Time
@@ -109,6 +110,7 @@ type Gateway struct {
 
 type client struct {
 	player   string
+	interest []domain.ZoneID // zones whose caravans it is sent; guarded by Gateway.mu
 	ip       string
 	send     chan any
 	commands *bucket
@@ -293,6 +295,14 @@ func (g *Gateway) handle(ctx context.Context, c *client, in Inbound) {
 		g.fail(c, in.ReqID, CodeRateLimited, nil)
 		return
 	}
+	switch in.Type {
+	case "dispatch":
+		g.dispatch(ctx, c, in)
+		return
+	case "watch":
+		g.watch(c, in)
+		return
+	}
 	port, market, ok := g.market(in.Port)
 	if !ok {
 		g.fail(c, in.ReqID, CodeUnknownPort, nil)
@@ -390,6 +400,7 @@ func (g *Gateway) hello(ctx context.Context, c *client, in Inbound) {
 	g.clients[c] = true
 	g.mu.Unlock()
 	g.enqueue(c, welcome)
+	g.greetWorld(c)
 	g.sendBalances(ctx, c.player)
 	for _, port := range g.ports {
 		for _, a := range g.goods {
