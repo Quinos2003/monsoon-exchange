@@ -16,6 +16,8 @@ import (
 //	{"type":"place","reqId":"1","port":"kaveri","good":"RICE","coid":"c1","side":"buy","orderType":"limit","price":120,"qty":5}
 //	{"type":"place","reqId":"2","good":"RICE","coid":"c2","side":"buy","orderType":"market","qty":5,"budget":900}
 //	{"type":"cancel","reqId":"3","good":"RICE","orderId":7}
+//	{"type":"dispatch","reqId":"4","from":"kaveri","to":"saltmere","cargo":{"RICE":20}}
+//	{"type":"watch","x":30000,"y":90000}
 type Inbound struct {
 	Type      string `json:"type"`
 	ReqID     string `json:"reqId,omitempty"`
@@ -30,6 +32,13 @@ type Inbound struct {
 	Qty       int64  `json:"qty,omitempty"`
 	Budget    int64  `json:"budget,omitempty"`
 	OrderID   uint64 `json:"orderId,omitempty"`
+	// dispatch
+	From  string           `json:"from,omitempty"`
+	To    string           `json:"to,omitempty"`
+	Cargo map[string]int64 `json:"cargo,omitempty"`
+	// watch: the map point the client is looking at
+	X int64 `json:"x,omitempty"`
+	Y int64 `json:"y,omitempty"`
 }
 
 // Outbound message types.
@@ -141,6 +150,8 @@ const (
 	CodeConflict           = "idempotency-conflict"
 	CodeUnknownGood        = "unknown-good"
 	CodeUnknownPort        = "unknown-port"
+	CodeNoRoute            = "no-route"
+	CodeBadCargo           = "bad-cargo"
 	CodeHalted             = "halted"
 	CodeInvalidPlayer      = "invalid-player"
 	CodeNameTaken          = "name-taken"
@@ -157,6 +168,8 @@ var codeMessages = map[string]string{
 	CodeConflict:           "client order id already used for a different order",
 	CodeUnknownGood:        "no market for that good",
 	CodeUnknownPort:        "no such port",
+	CodeNoRoute:            "no route between those ports",
+	CodeBadCargo:           "cargo must be known goods in positive whole units",
 	CodeHalted:             "market halted",
 	CodeInvalidPlayer:      "names are 1-64 of a-z, 0-9, - or _",
 	CodeNameTaken:          "that name is taken; log in with its secret",
@@ -176,6 +189,12 @@ func errorCode(err error) string {
 		return CodeUnknownGood
 	case errors.Is(err, service.ErrHalted):
 		return CodeHalted
+	case errors.Is(err, service.ErrUnknownPort):
+		return CodeUnknownPort
+	case errors.Is(err, domain.ErrNoRoute):
+		return CodeNoRoute
+	case errors.Is(err, domain.ErrInvalidTrip):
+		return CodeBadCargo
 	case errors.Is(err, domain.ErrInvalidAccount), errors.Is(err, service.ErrWeakSecret):
 		return CodeInvalidPlayer
 	case errors.Is(err, ports.ErrPlayerExists):
@@ -234,4 +253,82 @@ func toLevels(ls []domain.DepthLevel) []Level {
 		out[i] = Level{Price: l.Price, Qty: l.Qty, Orders: l.Orders}
 	}
 	return out
+}
+
+// World message types.
+const (
+	TypeWorld      = "world"
+	TypeCaravans   = "caravans"
+	TypeDispatched = "dispatched"
+	TypeArrival    = "arrival"
+)
+
+// WorldPoint is a map position in metres.
+type WorldPoint struct {
+	X int64 `json:"x"`
+	Y int64 `json:"y"`
+}
+
+// WorldPort is a port on the map.
+type WorldPort struct {
+	Name string     `json:"name"`
+	Pos  WorldPoint `json:"pos"`
+}
+
+// WorldRoute is a road or sea lane between two ports.
+type WorldRoute struct {
+	From string       `json:"from"`
+	To   string       `json:"to"`
+	Sea  bool         `json:"sea"`
+	Path []WorldPoint `json:"path"`
+}
+
+// World is the static map, sent once after welcome.
+type World struct {
+	Type           string       `json:"type"`
+	Width          int64        `json:"width"`
+	Height         int64        `json:"height"`
+	ZoneSize       int64        `json:"zoneSize"`
+	TicksPerSecond int          `json:"ticksPerSecond"`
+	Ports          []WorldPort  `json:"ports"`
+	Routes         []WorldRoute `json:"routes"`
+}
+
+// Caravan is one caravan as seen on the map.
+type Caravan struct {
+	Caravan   string     `json:"caravan"`
+	Owner     string     `json:"owner"`
+	From      string     `json:"from"`
+	To        string     `json:"to"`
+	Pos       WorldPoint `json:"pos"`
+	Travelled int64      `json:"travelled"`
+	Length    int64      `json:"length"`
+}
+
+// Caravans lists every caravan in the zones a client watches. Zones it
+// watches that are not listed are empty.
+type Caravans struct {
+	Type     string    `json:"type"`
+	Tick     int64     `json:"tick"`
+	Zones    []string  `json:"zones"`
+	Caravans []Caravan `json:"caravans"`
+}
+
+// Dispatched answers a dispatch: the caravan is loaded and on its way.
+type Dispatched struct {
+	Type    string `json:"type"`
+	ReqID   string `json:"reqId"`
+	Caravan string `json:"caravan"`
+	From    string `json:"from"`
+	To      string `json:"to"`
+	Depart  int64  `json:"depart"`
+	Arrive  int64  `json:"arrive"`
+}
+
+// Arrival tells a caravan's owner its cargo is unloaded at To.
+type Arrival struct {
+	Type    string           `json:"type"`
+	Caravan string           `json:"caravan"`
+	To      string           `json:"to"`
+	Cargo   map[string]int64 `json:"cargo"`
 }
