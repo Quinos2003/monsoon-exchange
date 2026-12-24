@@ -33,13 +33,14 @@ var FairPrices = map[domain.Asset]int64{
 }
 
 // portFactors make each port cheap in what it produces and dear in what it
-// lacks, in percent of FairPrices. Unlisted goods are 100.
+// wants (the README's world table), in percent of FairPrices. Unlisted
+// goods are 100.
 var portFactors = map[string]map[domain.Asset]int64{
-	"kaveri":    {domain.Rice: 70, domain.Cloth: 120},
-	"saltmere":  {domain.Salt: 60, domain.Fish: 70, domain.Timber: 130},
-	"tamarind":  {domain.Pepper: 65, domain.Indigo: 125, domain.Rice: 120},
-	"lotusgate": {domain.Iron: 70, domain.Copper: 70, domain.Pepper: 130},
-	"cinnabar":  {domain.Indigo: 70, domain.Cloth: 75, domain.Iron: 125},
+	"kaveri":    {domain.Rice: 70, domain.Jute: 70, domain.Iron: 130, domain.Salt: 130},
+	"saltmere":  {domain.Salt: 60, domain.Fish: 70, domain.Timber: 130, domain.Cloth: 125},
+	"ambergate": {domain.Timber: 65, domain.Pepper: 70, domain.Rice: 130, domain.Salt: 125},
+	"tamraghat": {domain.Iron: 70, domain.Copper: 70, domain.Pepper: 130, domain.Cloth: 125},
+	"indrasar":  {domain.Cloth: 70, domain.Indigo: 70, domain.Jute: 130, domain.Copper: 125},
 }
 
 // PortFair returns the starting fair price of good at port. The spread
@@ -65,13 +66,13 @@ type MarketMaker struct {
 	MinPrice int64
 	// Every > 1 requotes only every Every steps (or when nothing rests),
 	// to cut command volume.
-	Every    int
-	steps    int
-	market   Market
-	rng      *rand.Rand
-	fair     int64
-	resting  []uint64
-	coid     int
+	Every   int
+	steps   int
+	market  Market
+	rng     *rand.Rand
+	fair    int64
+	resting []uint64
+	coid    int
 }
 
 // NewMarketMaker returns a maker for good starting at fair.

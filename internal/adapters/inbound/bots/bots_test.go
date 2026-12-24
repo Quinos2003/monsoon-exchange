@@ -147,7 +147,7 @@ func TestMakerRequotesEveryNSteps(t *testing.T) {
 }
 
 func TestPortFair(t *testing.T) {
-	if PortFair("kaveri", domain.Rice) >= PortFair("tamarind", domain.Rice) {
+	if PortFair("kaveri", domain.Rice) >= PortFair("ambergate", domain.Rice) {
 		t.Fatal("rice should be cheaper where it grows")
 	}
 	if PortFair("nowhere", domain.Salt) != FairPrices[domain.Salt] {
