@@ -27,7 +27,10 @@ Goods are fungible units (`RICE`, `SALT`, `IRON`, ...). Coins (`COIN`) are the c
   - An attack needs the band within 600 m of the caravan at the current tick and off cooldown. The roll is a hash of band, caravan and tick (no RNG), and hits with chance strength / (strength + defence): band strength 3, caravan defence 1 + 2 per escort (up to 5, 25 coins each, paid in the same entry as the load).
   - A hit moves a quarter of each carried good (at least one unit) from the caravan's cargo to the band's cargo in one `loot` entry and starts a 1 s cooldown; a miss stuns the band for 5 s. A band unloads its cargo by docking within 1 km of a port. Caravans unload whatever is left on arrival.
 - **Guilds.** Players form guilds with a shared treasury. Guilds contest ports; the controlling guild sets a trade tax (capped) on that port's exchange and collects it.
+  - A member claims a free port for their guild by staking at least 500 coins from their account there; taking a held port needs 1.5x the holder's stake. Stakes are spent into a system sink, never refunded. The stake's ledger key names the port and the stake it displaces, so a retried claim never pays twice.
+  - The holder sets a tax of 0 to 5% (500 bps). Every fill at the port pays it out of the seller's proceeds into the port's tax sink, in the same trade entry. When a season begins, each port's collected tax is paid to its holder's treasury, once per season (keyed by season).
 - **Seasons.** The monsoon cycles through dry, pre-monsoon, monsoon and retreat. Sea lanes close or open, land routes flood, and production shifts, which moves prices.
+  - Seasons are a pure function of the world tick (30 minutes each, a two-hour cycle), so no scheduler state can drift. In the monsoon sea lanes take no departures and roads run at half speed (75% in the retreat); the season at departure fixes a trip. Market makers quote around a per-season price shift.
 
 ## Architecture
 
@@ -52,7 +55,7 @@ Go services in a hexagonal layout, a TypeScript + PixiJS browser client, Postgre
 | exchange | One matching engine per port. Single-threaded, deterministic, price-time priority. One process serves a port at a time: opening it takes a new epoch and an exclusive lease, and every ledger key the exchange writes is scoped by that epoch. Orders are round-scoped: they do not survive a restart, and opening a port first returns every hold there to its owner. |
 | ledger | Double-entry accounts for coins and every good, per player per port. Every trade, haul, raid and tax is one balanced journal entry. Every transfer carries an idempotency key. A reconciliation check proves the books balance. |
 | world | Zone servers running a 20 Hz authoritative tick. Interest management (players only receive entities near them). Caravans hand off between zones as they cross boundaries. Ticks count from a fixed genesis instant and a caravan's position is a pure function of its trip and the tick, so any zone server and any restart compute the same positions. Cargo rides in a `cargo:<player>:<caravan>` ledger account: a `load` entry when it departs, an `unload` entry at the destination, each keyed by caravan. |
-| orchestration | Long-running flows: voyages, guild wars, season changes. Temporal, added in a later phase. |
+| orchestration | Long-running flows: voyages, guild wars, season changes. Today these need no workflow engine: trips and seasons are pure functions of the tick, and every multi-step flow (claim, load, payout) is a chain of idempotent ledger entries that is safe to retry from the start. Temporal was skipped: it would add a server and a database we can't run on the target budget, for no flow that needs it yet. |
 | storage | Postgres for ledger journal, balances and engine snapshots. Redis later for presence and pub/sub. |
 | client | TypeScript + PixiJS. Original art, simple shapes are fine. |
 
