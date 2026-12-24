@@ -2,7 +2,10 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"sync"
+
+	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/core/ports"
 )
@@ -13,11 +16,25 @@ type EventLog struct {
 	recs []ports.MarketRecord
 }
 
-var _ ports.EventLog = (*EventLog)(nil)
+var (
+	_ ports.EventLog       = (*EventLog)(nil)
+	_ ports.EventLogReader = (*EventLog)(nil)
+)
 
 // Append implements ports.EventLog. It stores copies, so callers may reuse
 // their slices.
 func (l *EventLog) Append(_ context.Context, r ports.MarketRecord) error {
+	if (r.Place == nil) == (r.Cancel == nil) {
+		return errors.New("market record needs exactly one command")
+	}
+	r = cloneRecord(r)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.recs = append(l.recs, r)
+	return nil
+}
+
+func cloneRecord(r ports.MarketRecord) ports.MarketRecord {
 	r.Events = append(r.Events[:0:0], r.Events...)
 	if r.Place != nil {
 		p := *r.Place
@@ -27,21 +44,18 @@ func (l *EventLog) Append(_ context.Context, r ports.MarketRecord) error {
 		c := *r.Cancel
 		r.Cancel = &c
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.recs = append(l.recs, r)
-	return nil
+	return r
 }
 
-// Records returns a copy of the records for good, in order.
-func (l *EventLog) Records(good string) []ports.MarketRecord {
+// Records implements ports.EventLogReader.
+func (l *EventLog) Records(_ context.Context, port string, epoch int64, good domain.Asset) ([]ports.MarketRecord, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var out []ports.MarketRecord
 	for _, r := range l.recs {
-		if string(r.Good) == good {
-			out = append(out, r)
+		if r.Port == port && r.Epoch == epoch && r.Good == good {
+			out = append(out, cloneRecord(r))
 		}
 	}
-	return out
+	return out, nil
 }
