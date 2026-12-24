@@ -13,6 +13,9 @@ const (
 	KindPlayer AccountKind = "player"
 	// KindHold holds a player's funds reserved by resting orders at a port.
 	KindHold AccountKind = "hold"
+	// KindCargo is what one of a player's caravans carries. It belongs to no
+	// port: it moves with the caravan.
+	KindCargo AccountKind = "cargo"
 	// KindSystem is a game-owned account (mint, sinks). Only system
 	// accounts may carry a negative balance.
 	KindSystem AccountKind = "system"
@@ -22,6 +25,7 @@ const (
 //
 //	player:<port>:<name>
 //	hold:<port>:<name>
+//	cargo:<name>:<caravan>
 //	system:<name>
 type AccountID string
 
@@ -33,6 +37,11 @@ func PlayerAccount(port, player string) AccountID {
 // HoldAccount returns the order-reservation account of player at port.
 func HoldAccount(port, player string) AccountID {
 	return AccountID("hold:" + port + ":" + player)
+}
+
+// CargoAccount returns the cargo hold of player's caravan.
+func CargoAccount(player, caravan string) AccountID {
+	return AccountID("cargo:" + player + ":" + caravan)
 }
 
 // SystemAccount returns a game-owned account.
@@ -49,9 +58,10 @@ const ReservedPlayer = "system"
 
 // Account is a parsed AccountID.
 type Account struct {
-	Kind  AccountKind
-	Port  string // "" for system accounts
-	Owner string // player name, or the system account's name
+	Kind    AccountKind
+	Port    string // player and hold accounts only
+	Owner   string // player name, or the system account's name
+	Caravan string // cargo accounts only
 }
 
 // ParseAccount validates id and splits it into its parts.
@@ -59,7 +69,7 @@ func ParseAccount(id AccountID) (Account, error) {
 	parts := strings.Split(string(id), ":")
 	want := 3
 	switch AccountKind(parts[0]) {
-	case KindPlayer, KindHold:
+	case KindPlayer, KindHold, KindCargo:
 	case KindSystem:
 		want = 2
 	default:
@@ -75,6 +85,12 @@ func ParseAccount(id AccountID) (Account, error) {
 	}
 	if want == 2 {
 		return Account{Kind: KindSystem, Owner: parts[1]}, nil
+	}
+	if AccountKind(parts[0]) == KindCargo {
+		if parts[1] == ReservedPlayer {
+			return Account{}, fmt.Errorf("%w: player name %q is reserved", ErrInvalidAccount, ReservedPlayer)
+		}
+		return Account{Kind: KindCargo, Owner: parts[1], Caravan: parts[2]}, nil
 	}
 	if parts[2] == ReservedPlayer {
 		return Account{}, fmt.Errorf("%w: player name %q is reserved", ErrInvalidAccount, ReservedPlayer)
@@ -103,12 +119,19 @@ func (id AccountID) Port() string {
 	return a.Port
 }
 
-// Owner returns the player of a player or hold account, or "" otherwise.
+// Owner returns the player of a player, hold or cargo account, or ""
+// otherwise.
 func (id AccountID) Owner() string {
 	if a, _ := ParseAccount(id); a.Kind != KindSystem {
 		return a.Owner
 	}
 	return ""
+}
+
+// Caravan returns the caravan of a cargo account, or "" otherwise.
+func (id AccountID) Caravan() string {
+	a, _ := ParseAccount(id)
+	return a.Caravan
 }
 
 // MayGoNegative reports whether the account is allowed a negative balance.
