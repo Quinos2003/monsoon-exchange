@@ -7,19 +7,26 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 
 interface OpenOrder {
   id: number;
+  port: string;
   good: string;
   side: string;
   price: number;
   qty: number;
 }
 
+// Order ids are per book, so books and orders are keyed by port/good.
+const key = (port: string, good: string, id?: number) => (id === undefined ? `${port}/${good}` : `${port}/${good}/${id}`);
+
 const state = {
   player: "",
+  ports: [] as string[],
   goods: [] as string[],
+  port: "",
   selected: "RICE",
   books: new Map<string, { bids: Level[]; asks: Level[] }>(),
-  orders: new Map<number, OpenOrder>(),
-  pending: new Map<string, string>(), // reqId -> good
+  balances: new Map<string, { spendable: Record<string, number>; held: Record<string, number> }>(),
+  orders: new Map<string, OpenOrder>(),
+  pending: new Map<string, { port: string; good: string }>(), // reqId -> book
   reqSeq: 0,
 };
 
@@ -33,14 +40,32 @@ function wsURL(): string {
   return `${proto}//${location.host}/ws`;
 }
 
-function nextReq(good: string): string {
+function nextReq(port: string, good: string): string {
   const id = String(++state.reqSeq);
-  state.pending.set(id, good);
+  state.pending.set(id, { port, good });
   return id;
 }
 
 function coid(): string {
   return `${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`;
+}
+
+function renderPorts(): void {
+  $("ports").replaceChildren(
+    ...state.ports.map((p) => {
+      const li = document.createElement("li");
+      li.textContent = p;
+      li.className = p === state.port ? "selected" : "";
+      li.onclick = () => {
+        state.port = p;
+        renderPorts();
+        renderGoods();
+        renderBook();
+        renderBalances();
+      };
+      return li;
+    }),
+  );
 }
 
 function renderGoods(): void {
@@ -58,15 +83,16 @@ function renderGoods(): void {
       return li;
     }),
   );
-  $("ticket-title").textContent = `Order ${state.selected}`;
+  $("ticket-title").textContent = `Order ${state.selected} at ${state.port}`;
 }
 
 function renderBook(): void {
-  const b = state.books.get(state.selected) ?? { bids: [], asks: [] };
-  void view?.render(state.selected, b.bids, b.asks);
+  const b = state.books.get(key(state.port, state.selected)) ?? { bids: [], asks: [] };
+  void view?.render(`${state.selected} @ ${state.port}`, b.bids, b.asks);
 }
 
-function renderBalances(spendable: Record<string, number>, held: Record<string, number>): void {
+function renderBalances(): void {
+  const { spendable, held } = state.balances.get(state.port) ?? { spendable: {}, held: {} };
   const assets = Array.from(new Set([...Object.keys(spendable), ...Object.keys(held)])).sort();
   const fmt = (a: string, v: number | undefined) => (v === undefined ? "" : a === "COIN" ? formatCoins(v) : String(v));
   const rows = assets.map((a) => `<tr><td>${a}</td><td>${fmt(a, spendable[a])}</td><td class="held">${fmt(a, held[a])}</td></tr>`);
@@ -78,10 +104,11 @@ function renderOrders(): void {
   ul.replaceChildren(
     ...Array.from(state.orders.values()).map((o) => {
       const li = document.createElement("li");
-      li.textContent = `${o.good} ${o.side} ${o.qty} @ ${formatCoins(o.price)} `;
+      li.textContent = `${o.port} ${o.good} ${o.side} ${o.qty} @ ${formatCoins(o.price)} `;
       const btn = document.createElement("button");
       btn.textContent = "cancel";
-      btn.onclick = () => conn?.send({ type: "cancel", reqId: nextReq(o.good), good: o.good, orderId: o.id });
+      btn.onclick = () =>
+        conn?.send({ type: "cancel", reqId: nextReq(o.port, o.good), port: o.port, good: o.good, orderId: o.id });
       li.appendChild(btn);
       return li;
     }),
@@ -107,37 +134,45 @@ function onMessage(m: Outbound): void {
       }
       state.player = m.player;
       state.goods = m.goods;
-      $("who").textContent = `${m.player} @ ${m.port}`;
+      state.ports = m.ports;
+      state.port = m.port;
+      $("who").textContent = m.player;
       $("login").hidden = true;
       $("app").hidden = false;
+      renderPorts();
       renderGoods();
       break;
     case "balances":
-      renderBalances(m.spendable, m.held);
+      state.balances.set(m.port, { spendable: m.spendable, held: m.held });
+      if (m.port === state.port) renderBalances();
       break;
     case "book":
-      state.books.set(m.good, { bids: m.bids, asks: m.asks });
-      if (m.good === state.selected) renderBook();
+      state.books.set(key(m.port, m.good), { bids: m.bids, asks: m.asks });
+      if (m.port === state.port && m.good === state.selected) renderBook();
       break;
     case "trade":
-      tape(`${m.good} ${m.side === "buy" ? "▲" : "▼"} ${m.qty} @ ${formatCoins(m.price)}`);
+      if (m.port === state.port) tape(`${m.good} ${m.side === "buy" ? "▲" : "▼"} ${m.qty} @ ${formatCoins(m.price)}`);
       break;
     case "fill": {
-      tape(`you ${m.side} ${m.qty} ${m.good} @ ${formatCoins(m.price)}`);
-      const o = state.orders.get(m.orderId);
-      if (o && m.remaining === 0) state.orders.delete(m.orderId);
+      tape(`you ${m.side} ${m.qty} ${m.good} @ ${formatCoins(m.price)} in ${m.port}`);
+      const k = key(m.port, m.good, m.orderId);
+      const o = state.orders.get(k);
+      if (o && m.remaining === 0) state.orders.delete(k);
       else if (o) o.qty = m.remaining;
       renderOrders();
       break;
     }
     case "ack": {
-      const good = state.pending.get(m.reqId) ?? state.selected;
+      const book = state.pending.get(m.reqId);
       state.pending.delete(m.reqId);
+      if (!book) break;
+      const { port, good } = book;
       for (const e of m.events) {
         if (e.kind === "rested" && e.orderId !== undefined) {
-          state.orders.set(e.orderId, { id: e.orderId, good, side: e.side ?? "", price: e.price ?? 0, qty: e.qty ?? 0 });
+          const o = { id: e.orderId, port, good, side: e.side ?? "", price: e.price ?? 0, qty: e.qty ?? 0 };
+          state.orders.set(key(port, good, e.orderId), o);
         }
-        if (e.kind === "cancelled" && e.orderId !== undefined) state.orders.delete(e.orderId);
+        if (e.kind === "cancelled" && e.orderId !== undefined) state.orders.delete(key(port, good, e.orderId));
         if (e.kind === "rejected") $("order-msg").textContent = `rejected: ${e.reason}`;
       }
       renderOrders();
@@ -204,7 +239,8 @@ $("order-form").addEventListener("submit", (ev) => {
   const orderType = (form.elements.namedItem("otype") as RadioNodeList).value as "limit" | "market";
   const qty = parseQty($<HTMLInputElement>("qty").value);
   if (qty === null) return void ($("order-msg").textContent = "quantity must be a whole number above 0");
-  const msg = { type: "place" as const, reqId: nextReq(state.selected), good: state.selected, coid: coid(), side, orderType, qty };
+  const { port, selected: good } = state;
+  const msg = { type: "place" as const, reqId: nextReq(port, good), port, good, coid: coid(), side, orderType, qty };
   if (orderType === "limit") {
     const price = parseCoins($<HTMLInputElement>("price").value);
     if (price === null || price === 0) return void ($("order-msg").textContent = "price like 12.50");

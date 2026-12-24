@@ -11,9 +11,9 @@ body { margin: 0; }
 #app[hidden], #login[hidden] { display: none; }
 main { display: flex; flex-direction: column; gap: 12px; }
 #tape { font-family: Menlo, monospace; font-size: 12px; height: 160px; overflow: hidden; }
-#goods { list-style: none; padding: 0; margin: 0 0 12px; }
-#goods li { padding: 4px 8px; cursor: pointer; border-radius: 4px; }
-#goods li.selected { background: #1f3d52; }
+#goods, #ports { list-style: none; padding: 0; margin: 0 0 12px; }
+#goods li, #ports li { padding: 4px 8px; cursor: pointer; border-radius: 4px; }
+#goods li.selected, #ports li.selected { background: #1f3d52; }
 table { width: 100%; font-family: Menlo, monospace; font-size: 12px; }
 td:not(:first-child), th { text-align: right; }
 .held { color: #9fb3c0; }
