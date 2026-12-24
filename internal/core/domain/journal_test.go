@@ -17,6 +17,9 @@ var (
 	raviHold = HoldAccount("kaveri", "ravi")
 	ashaSalt = PlayerAccount("saltmere", "asha")
 	sink     = SystemAccount("sink")
+	ashaC1   = CargoAccount("asha", "c1")
+	ashaC2   = CargoAccount("asha", "c2")
+	raviC1   = CargoAccount("ravi", "c1")
 )
 
 func tr(t testing.TB, key, kind string, from, to AccountID, asset Asset, amount int64) JournalEntry {
@@ -96,6 +99,22 @@ func TestKindRules(t *testing.T) {
 		{"release own", entry(EntryRelease, Posting{ashaHold, Coin, -5}, Posting{asha, Coin, 5}), true},
 		{"release to other", entry(EntryRelease, Posting{ashaHold, Coin, -5}, Posting{ravi, Coin, 5}), false},
 		{"release across ports", entry(EntryRelease, Posting{ashaHold, Coin, -5}, Posting{ashaSalt, Coin, 5}), false},
+		{"load own caravan", entry(EntryLoad, Posting{asha, Rice, -5}, Posting{ashaC1, Rice, 5}, Posting{asha, Salt, -2}, Posting{ashaC1, Salt, 2}), true},
+		{"load coin", entry(EntryLoad, Posting{asha, Coin, -5}, Posting{ashaC1, Coin, 5}), true},
+		{"load other's caravan", entry(EntryLoad, Posting{asha, Rice, -5}, Posting{raviC1, Rice, 5}), false},
+		{"load from hold", entry(EntryLoad, Posting{ashaHold, Rice, -5}, Posting{ashaC1, Rice, 5}), false},
+		{"load reversed", entry(EntryLoad, Posting{ashaC1, Rice, -5}, Posting{asha, Rice, 5}), false},
+		{"load two caravans", entry(EntryLoad, Posting{asha, Rice, -5}, Posting{ashaC1, Rice, 3}, Posting{ashaC2, Rice, 2}), false},
+		{"load from two ports", entry(EntryLoad, Posting{asha, Rice, -3}, Posting{ashaSalt, Rice, -2}, Posting{ashaC1, Rice, 5}), false},
+		{"load from mint", entry(EntryLoad, Posting{Mint, Rice, -5}, Posting{ashaC1, Rice, 5}), false},
+		{"unload own", entry(EntryUnload, Posting{ashaC1, Rice, -5}, Posting{ashaSalt, Rice, 5}), true},
+		{"unload to other", entry(EntryUnload, Posting{ashaC1, Rice, -5}, Posting{ravi, Rice, 5}), false},
+		{"unload to two ports", entry(EntryUnload, Posting{ashaC1, Rice, -5}, Posting{asha, Rice, 3}, Posting{ashaSalt, Rice, 2}), false},
+		{"unload to system", entry(EntryUnload, Posting{ashaC1, Rice, -5}, Posting{sink, Rice, 5}), false},
+		{"cargo to cargo", entry(EntryUnload, Posting{ashaC1, Rice, -5}, Posting{ashaC2, Rice, 5}), false},
+		{"trade with cargo", entry(EntryTrade, Posting{ashaC1, Coin, -5}, Posting{ravi, Coin, 5}, Posting{ravi, Rice, -1}, Posting{asha, Rice, 1}), false},
+		{"hold into cargo", entry(EntryHold, Posting{asha, Coin, -5}, Posting{ashaC1, Coin, 5}), false},
+		{"mint into cargo", entry(EntryMint, Posting{Mint, Rice, -5}, Posting{ashaC1, Rice, 5}), false},
 	}
 	for _, c := range cases {
 		err := c.e.Validate()
@@ -473,5 +492,45 @@ func TestApplyPreservesConservation(t *testing.T) {
 	}
 	if applied < 1000 {
 		t.Fatalf("only %d entries applied; generator too restrictive", applied)
+	}
+}
+
+func TestCargoEntry(t *testing.T) {
+	load, err := CargoEntry("load:c1", EntryLoad, "kaveri", "asha", "c1", map[Asset]int64{Salt: 2, Rice: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if load.Kind != EntryLoad || len(load.Postings) != 4 || load.Postings[0] != (Posting{asha, Rice, -5}) || load.Postings[1] != (Posting{ashaC1, Rice, 5}) {
+		t.Fatalf("load %+v", load)
+	}
+	unload, err := CargoEntry("unload:c1", EntryUnload, "saltmere", "asha", "c1", map[Asset]int64{Rice: 5})
+	if err != nil || unload.Postings[0] != (Posting{ashaC1, Rice, -5}) || unload.Postings[1] != (Posting{ashaSalt, Rice, 5}) {
+		t.Fatalf("unload %+v %v", unload, err)
+	}
+	for _, goods := range []map[Asset]int64{{}, {Rice: 0}, {Rice: -1}, {"GOLD": 1}} {
+		if _, err := CargoEntry("k", EntryLoad, "kaveri", "asha", "c1", goods); err == nil {
+			t.Errorf("accepted %v", goods)
+		}
+	}
+	if _, err := CargoEntry("k", EntryLoad, "kaveri", "system", "c1", map[Asset]int64{Rice: 1}); err == nil {
+		t.Error("loaded for the reserved player")
+	}
+	// Round trip through a ledger: what loads at kaveri unloads at saltmere,
+	// nothing created or lost.
+	bal := map[BalanceKey]int64{{asha, Rice}: 5}
+	for _, e := range []JournalEntry{load, unload} {
+		if e.Kind == EntryLoad {
+			e = JournalEntry{IdempotencyKey: "l", Kind: EntryLoad, Postings: e.Postings[:2]}
+		}
+		next, err := e.Apply(bal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range next {
+			bal[k] = v
+		}
+	}
+	if bal[BalanceKey{asha, Rice}] != 0 || bal[BalanceKey{ashaC1, Rice}] != 0 || bal[BalanceKey{ashaSalt, Rice}] != 5 {
+		t.Fatalf("balances %v", bal)
 	}
 }
