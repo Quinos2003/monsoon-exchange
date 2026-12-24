@@ -52,10 +52,13 @@ const (
 	EntryLoad    = "load"
 	EntryUnload  = "unload"
 	EntryLoot    = "loot"
+	EntryFee     = "fee"
+	EntryPayout  = "payout"
 )
 
 var knownKinds = map[string]bool{EntryMint: true, EntryTrade: true, EntryHold: true, EntryRelease: true,
-	EntryLoad: true, EntryUnload: true, EntryLoot: true}
+	EntryLoad: true, EntryUnload: true, EntryLoot: true,
+	EntryFee: true, EntryPayout: true}
 
 // MaxPostings caps the size of a single entry.
 const MaxPostings = 64
@@ -156,6 +159,9 @@ func (e JournalEntry) checkBalanced() error {
 //   - release: the reverse of hold.
 //   - load and unload: see checkCargo.
 //   - loot: see checkLoot.
+//   - fee: one player pays coin out of one player account to system
+//     sinks.
+//   - payout: coin from one system account to one guild treasury.
 func (e JournalEntry) checkKind(ps []parsed) error {
 	bad := func(p parsed, why string) error {
 		return fmt.Errorf("%w: %s entry cannot %s %s: %s", ErrInvalidEntry, e.Kind, verb(p.Posting), p.Account, why)
@@ -176,6 +182,8 @@ func (e JournalEntry) checkKind(ps []parsed) error {
 		return e.checkCargo(ps)
 	case EntryLoot:
 		return e.checkLoot(ps)
+	case EntryFee, EntryPayout:
+		return e.checkTransfer(ps)
 	case EntryHold, EntryRelease:
 		from, to := KindPlayer, KindHold
 		if e.Kind == EntryRelease {
@@ -203,7 +211,28 @@ func (e JournalEntry) checkKind(ps []parsed) error {
 // and pays one asset while receiving the other.
 func (e JournalEntry) checkTrade(ps []parsed) error {
 	fail := func(why string) error { return fmt.Errorf("%w: trade %s", ErrInvalidEntry, why) }
+	// A trade may carry the port's tax: one coin credit to the port's tax
+	// sink, paid out of what the seller receives.
+	var rest []parsed
+	var tax *parsed
+	for i := range ps {
+		if ps[i].acct.Kind == KindSystem {
+			if tax != nil {
+				return fail("pays tax once")
+			}
+			tax = &ps[i]
+			continue
+		}
+		rest = append(rest, ps[i])
+	}
+	if len(rest) == 0 {
+		return fail("touches only player and hold accounts")
+	}
+	ps = rest
 	port := ps[0].acct.Port
+	if tax != nil && (tax.Account != TaxSink(port) || tax.Asset != Coin || tax.Amount < 0) {
+		return fail("pays tax in coin to its port's tax sink only")
+	}
 	var owners []string
 	var good Asset
 	for _, p := range ps {
@@ -327,6 +356,39 @@ func (e JournalEntry) checkLoot(ps []parsed) error {
 	}
 	if src.acct.Owner == dst.acct.Owner {
 		return fail("is between two players")
+	}
+	return nil
+}
+
+// checkTransfer enforces fee and payout shapes: coin only, from exactly
+// one account to accounts of one kind.
+func (e JournalEntry) checkTransfer(ps []parsed) error {
+	fail := func(why string) error { return fmt.Errorf("%w: %s %s", ErrInvalidEntry, e.Kind, why) }
+	from, to := KindPlayer, KindSystem
+	if e.Kind == EntryPayout {
+		from, to = KindSystem, KindGuild
+	}
+	var src, dst AccountID
+	for _, p := range ps {
+		if p.Asset != Coin {
+			return fail("moves coin only")
+		}
+		want := to
+		if p.Amount < 0 {
+			want = from
+			if src != "" && src != p.Account {
+				return fail("has one payer")
+			}
+			src = p.Account
+		} else {
+			if e.Kind == EntryPayout && dst != "" && dst != p.Account {
+				return fail("pays one guild")
+			}
+			dst = p.Account
+		}
+		if p.acct.Kind != want {
+			return fail(fmt.Sprintf("cannot %s %s: wrong account kind", verb(p.Posting), p.Account))
+		}
 	}
 	return nil
 }
@@ -472,14 +534,16 @@ func Transfer(key, kind string, from, to AccountID, asset Asset, amount int64) (
 	}, nil
 }
 
-// Fill describes one match: buyer pays Coin cowries to seller for Qty units
-// of Good at Port. The From*Hold flags say whether each side pays out of its
+// Fill describes one match: buyer pays Coin cowries for Qty units of Good
+// at Port; the seller receives Coin minus Tax, and Tax goes to the port's
+// tax sink. The From*Hold flags say whether each side pays out of its
 // order reservation or its spendable balance.
 type Fill struct {
 	Port           string
 	Buyer, Seller  string
 	Good           Asset
 	Qty, Coin      int64
+	Tax            int64 // coin to the port's tax sink, out of the seller's proceeds
 	BuyerFromHold  bool
 	SellerFromHold bool
 }
@@ -488,6 +552,9 @@ type Fill struct {
 func (f Fill) Entry(key string) (JournalEntry, error) {
 	if f.Qty <= 0 || f.Coin <= 0 {
 		return JournalEntry{}, fmt.Errorf("%w: fill needs positive qty and coin, got %d and %d", ErrInvalidEntry, f.Qty, f.Coin)
+	}
+	if f.Tax < 0 || f.Tax >= f.Coin {
+		return JournalEntry{}, fmt.Errorf("%w: tax %d must be below the fill's %d coin", ErrInvalidEntry, f.Tax, f.Coin)
 	}
 	src := func(owner string, hold bool) AccountID {
 		if hold {
@@ -500,10 +567,13 @@ func (f Fill) Entry(key string) (JournalEntry, error) {
 		Kind:           EntryTrade,
 		Postings: []Posting{
 			{Account: src(f.Buyer, f.BuyerFromHold), Asset: Coin, Amount: -f.Coin},
-			{Account: PlayerAccount(f.Port, f.Seller), Asset: Coin, Amount: f.Coin},
+			{Account: PlayerAccount(f.Port, f.Seller), Asset: Coin, Amount: f.Coin - f.Tax},
 			{Account: src(f.Seller, f.SellerFromHold), Asset: f.Good, Amount: -f.Qty},
 			{Account: PlayerAccount(f.Port, f.Buyer), Asset: f.Good, Amount: f.Qty},
 		},
+	}
+	if f.Tax > 0 {
+		e.Postings = append(e.Postings, Posting{Account: TaxSink(f.Port), Asset: Coin, Amount: f.Tax})
 	}
 	return e, e.Validate()
 }
