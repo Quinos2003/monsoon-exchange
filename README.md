@@ -48,7 +48,7 @@ Go services in a hexagonal layout, a TypeScript + PixiJS browser client, Postgre
 | gateway | WebSocket endpoint for the client. Authenticates the session, routes commands to exchange/ledger/world, fans out market data and world updates. |
 | exchange | One matching engine per port. Single-threaded, deterministic, price-time priority. One process serves a port at a time: opening it takes a new epoch and an exclusive lease, and every ledger key the exchange writes is scoped by that epoch. Orders are round-scoped: they do not survive a restart, and opening a port first returns every hold there to its owner. |
 | ledger | Double-entry accounts for coins and every good, per player per port. Every trade, haul, raid and tax is one balanced journal entry. Every transfer carries an idempotency key. A reconciliation check proves the books balance. |
-| world | Zone servers running a 20 Hz authoritative tick. Interest management (players only receive entities near them). Caravans hand off between zones as they cross boundaries. |
+| world | Zone servers running a 20 Hz authoritative tick. Interest management (players only receive entities near them). Caravans hand off between zones as they cross boundaries. Ticks count from a fixed genesis instant and a caravan's position is a pure function of its trip and the tick, so any zone server and any restart compute the same positions. Cargo rides in a `cargo:<player>:<caravan>` ledger account: a `load` entry when it departs, an `unload` entry at the destination, each keyed by caravan. |
 | orchestration | Long-running flows: voyages, guild wars, season changes. Temporal, added in a later phase. |
 | storage | Postgres for ledger journal, balances and engine snapshots. Redis later for presence and pub/sub. |
 | client | TypeScript + PixiJS. Original art, simple shapes are fine. |
@@ -60,7 +60,7 @@ cmd/                      composition roots (wire adapters into services)
 internal/core/domain      entities and rules, no I/O
 internal/core/ports       interfaces the core needs or offers
 internal/core/service     use cases built on domain + ports
-internal/adapters/inbound   WebSocket gateway, bots
+internal/adapters/inbound   WebSocket gateway, bots, world ticker
 internal/adapters/outbound  Postgres, in-memory stores, event log
 client/                   TypeScript + PixiJS client
 ```
