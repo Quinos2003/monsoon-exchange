@@ -30,12 +30,14 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/bots"
+	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/ticker"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/ws"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/outbound/memory"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/outbound/postgres"
@@ -124,17 +126,18 @@ func loopback(addr string) bool {
 type app struct {
 	handler   http.Handler
 	gateway   *ws.Gateway
-	world     domain.World
+	world     *service.World
 	exchanges map[string]*service.Exchange
 	ledger    *service.Ledger
-	bots     []bots.Bot
-	close    func()
+	bots      []bots.Bot
+	close     func()
 }
 
 func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	var store ports.LedgerStore = memory.NewLedgerStore()
 	var epochs ports.EpochStore = &memory.EpochStore{}
 	var playerStore ports.PlayerStore = &memory.PlayerStore{}
+	var trips ports.TripStore = &memory.TripStore{}
 	closeFn := func() {}
 	if cfg.databaseURL != "" {
 		pool, err := pgxpool.New(ctx, cfg.databaseURL)
@@ -146,7 +149,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 			return nil, fmt.Errorf("migrate: %w", err)
 		}
 		store, epochs, closeFn = postgres.NewLedgerStore(pool), postgres.NewEpochStore(pool), pool.Close
-		playerStore = postgres.NewPlayerStore(pool)
+		playerStore, trips = postgres.NewPlayerStore(pool), postgres.NewTripStore(pool)
 	}
 	ledger := service.NewLedger(store)
 	goods := domain.Goods()
@@ -192,6 +195,17 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	gwCfg := cfg.gateway
 	gwCfg.OriginPatterns = cfg.origins
 	gw := ws.New(markets, ledger, players, goods, gwCfg, log)
+	// The world resumes stored trips at the current tick: caravans that
+	// arrived while the server was down unload on the first tick.
+	world, err := service.NewWorld(coast, ledger, trips)
+	if err == nil {
+		err = world.Restore(ctx, ticker.TickAt(time.Now()))
+	}
+	if err != nil {
+		closeFn()
+		return nil, fmt.Errorf("world: %w", err)
+	}
+	gw.AttachWorld(world)
 	botList, err := newBots(ctx, gw, coast, ledger, playerStore, goods)
 	if err != nil {
 		closeFn()
@@ -211,7 +225,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 		}
 		fmt.Fprintln(w, "ok")
 	})
-	return &app{handler: mux, gateway: gw, world: coast, exchanges: exchanges, ledger: ledger, bots: botList, close: closeFn}, nil
+	return &app{handler: mux, gateway: gw, world: world, exchanges: exchanges, ledger: ledger, bots: botList, close: closeFn}, nil
 }
 
 // newBots reserves the bot names in the player store (before the server
@@ -262,6 +276,9 @@ func botCount(world domain.World, goods []domain.Asset) int {
 	return len(world.Ports) * (len(goods) + 1)
 }
 
+// framePublishEvery sends clients every 2nd world tick (10 Hz).
+const framePublishEvery = 2
+
 // reconcileEvery is how often the ledger is checked for drift.
 const reconcileEvery = time.Minute
 
@@ -305,14 +322,19 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	}
 	srv := &http.Server{Addr: cfg.addr, Handler: a.handler, ReadHeaderTimeout: 5 * time.Second}
 	// Shutdown order: stop accepting, end WebSocket sessions (GoingAway),
-	// then close the exchange and the database.
+	// stop the background loops, then close the exchanges and the database.
 	defer a.close()
+	loops, stopLoops := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer stopLoops()
 	defer a.gateway.Shutdown()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	go reconcileLoop(ctx, a.ledger, reconcileEvery, log)
+	wg.Go(func() { reconcileLoop(loops, a.ledger, reconcileEvery, log) })
+	wg.Go(func() { ticker.Run(loops, a.world, a.gateway, framePublishEvery, time.Now, log) })
 	if cfg.bots {
-		go bots.Run(ctx, botInterval, log, a.bots...)
+		wg.Go(func() { bots.Run(loops, botInterval, log, a.bots...) })
 	}
 	log.Info("listening", "addr", cfg.addr, "port", Port, "postgres", cfg.databaseURL != "", "faucet", cfg.faucet)
 	select {
