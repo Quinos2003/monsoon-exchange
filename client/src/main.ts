@@ -2,7 +2,7 @@ import "./style.css";
 import { BookView } from "./bookview";
 import { MapView } from "./mapview";
 import { formatCoins, parseCoins, parseQty } from "./money";
-import { Connection, type Level, type Outbound } from "./protocol";
+import { Connection, type CaravanMsg, type Level, type Outbound } from "./protocol";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -29,6 +29,8 @@ const state = {
   orders: new Map<string, OpenOrder>(),
   pending: new Map<string, { port: string; good: string }>(), // reqId -> book
   reqSeq: 0,
+  caravans: [] as CaravanMsg[],
+  hasBand: false,
 };
 
 let conn: Connection | null = null;
@@ -150,8 +152,25 @@ function onMessage(m: Outbound): void {
       renderDispatch();
       break;
     case "caravans":
-      void map?.render(m.caravans, state.player);
-      $("caravan-count").textContent = `${m.caravans.length} caravans in view`;
+      state.caravans = m.caravans;
+      state.hasBand ||= m.bands.some((b) => b.owner === state.player);
+      void map?.render(m.caravans, m.bands, state.player);
+      $("caravan-count").textContent = `${m.caravans.length} caravans, ${m.bands.length} bands in view`;
+      break;
+    case "band":
+      state.hasBand = true;
+      $("raid-msg").textContent = `band at ${m.pos.x}, ${m.pos.y}: click the map to steer, click a caravan to attack`;
+      break;
+    case "raid":
+      $("raid-msg").textContent = m.hit
+        ? `hit ${m.caravan} (roll ${m.roll}): took ${Object.entries(m.loot).map(([a, n]) => `${n} ${a}`).join(", ")}`
+        : `repelled by ${m.caravan} (roll ${m.roll})`;
+      break;
+    case "raided":
+      tape(`${m.by} raided your caravan ${m.caravan}: lost ${Object.entries(m.loot).map(([a, n]) => `${n} ${a}`).join(", ")}`);
+      break;
+    case "docked":
+      $("raid-msg").textContent = `docked at ${m.port}: ${Object.entries(m.cargo).map(([a, n]) => `${n} ${a}`).join(", ") || "nothing aboard"}`;
       break;
     case "dispatched":
       tape(`caravan ${m.caravan} left ${m.from} for ${m.to}`);
@@ -208,6 +227,7 @@ function onMessage(m: Outbound): void {
         if (m.code === "name-taken" || m.code === "bad-credentials") $("secret").focus();
       }
       else if (m.reqId?.startsWith("d")) $("dispatch-msg").textContent = `${m.code}: ${m.message}`;
+      else if (m.reqId?.startsWith("r")) $("raid-msg").textContent = `${m.code}: ${m.message}`;
       else $("order-msg").textContent = `${m.code}: ${m.message}`;
       break;
   }
@@ -234,7 +254,7 @@ async function login(name: string, typedSecret: string): Promise<void> {
     return;
   }
   view ??= new BookView($("stage"));
-  map ??= new MapView($("map"), (x, y) => conn?.send({ type: "watch", x, y }));
+  map ??= new MapView($("map"), onMapClick);
   const saved = localStorage.getItem(secretKey(name));
   const secret = typedSecret || saved || undefined;
   lastName = name;
@@ -289,6 +309,23 @@ $("dispatch-form").addEventListener("submit", (ev) => {
   if (qty === null) return void ($("dispatch-msg").textContent = "quantity must be a whole number above 0");
   const good = $<HTMLSelectElement>("dispatch-good").value;
   const reqId = `d${++state.reqSeq}`;
-  conn?.send({ type: "dispatch", reqId, from: state.port, to: $<HTMLSelectElement>("dispatch-to").value, cargo: { [good]: qty } });
+  const escorts = Number($<HTMLSelectElement>("dispatch-escorts").value);
+  conn?.send({ type: "dispatch", reqId, from: state.port, to: $<HTMLSelectElement>("dispatch-to").value, cargo: { [good]: qty }, escorts });
   $("dispatch-msg").textContent = "loading";
 });
+
+const raidReq = () => `r${++state.reqSeq}`;
+
+/** A click on the map attacks a nearby caravan, else steers the band there
+ * (if raised), and always watches around the spot. */
+function onMapClick(x: number, y: number): void {
+  conn?.send({ type: "watch", x, y });
+  if (!state.hasBand || !map) return;
+  const reach = 12 * map.metresPerPixel();
+  const target = state.caravans.find((c) => c.owner !== state.player && Math.hypot(c.pos.x - x, c.pos.y - y) <= reach);
+  if (target) conn?.send({ type: "attack", reqId: raidReq(), caravan: target.caravan });
+  else conn?.send({ type: "steer", reqId: raidReq(), x, y });
+}
+
+$("raise-band").addEventListener("click", () => conn?.send({ type: "raise", reqId: raidReq(), port: state.port }));
+$("dock-band").addEventListener("click", () => conn?.send({ type: "dock", reqId: raidReq() }));

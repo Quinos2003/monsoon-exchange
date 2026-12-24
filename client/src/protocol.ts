@@ -43,9 +43,20 @@ export interface CaravanMsg {
   length: number;
 }
 
+export interface BandMsg {
+  owner: string;
+  pos: Pt;
+  target: Pt;
+  readyAt?: number;
+}
+
 export type Outbound =
   | WorldMsg
-  | { type: "caravans"; tick: number; zones: string[]; caravans: CaravanMsg[] }
+  | { type: "caravans"; tick: number; zones: string[]; caravans: CaravanMsg[]; bands: BandMsg[] }
+  | ({ type: "band" } & BandMsg)
+  | { type: "raid"; reqId: string; caravan: string; hit: boolean; roll: number; loot: Record<string, number>; readyAt: number }
+  | { type: "raided"; caravan: string; by: string; loot: Record<string, number> }
+  | { type: "docked"; reqId: string; port: string; cargo: Record<string, number> }
   | { type: "dispatched"; reqId: string; caravan: string; from: string; to: string; depart: number; arrive: number }
   | { type: "arrival"; caravan: string; to: string; cargo: Record<string, number> }
   | { type: "welcome"; player: string; secret?: string; port: string; ports: string[]; goods: string[] }
@@ -94,6 +105,7 @@ export interface DispatchMsg {
   from: string;
   to: string;
   cargo: Record<string, number>;
+  escorts: number;
 }
 
 export type Inbound =
@@ -101,7 +113,11 @@ export type Inbound =
   | PlaceMsg
   | CancelMsg
   | DispatchMsg
-  | { type: "watch"; x: number; y: number };
+  | { type: "watch"; x: number; y: number }
+  | { type: "raise"; reqId: string; port: string }
+  | { type: "steer"; reqId: string; x: number; y: number }
+  | { type: "attack"; reqId: string; caravan: string }
+  | { type: "dock"; reqId: string };
 
 /** A thin socket wrapper that reconnects are left to the caller for. */
 export class Connection {

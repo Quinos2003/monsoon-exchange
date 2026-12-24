@@ -1,5 +1,5 @@
 import { Application, Container, Graphics, Text } from "pixi.js";
-import type { CaravanMsg, WorldMsg } from "./protocol";
+import type { BandMsg, CaravanMsg, WorldMsg } from "./protocol";
 
 const LAND = 0x23382a;
 const SEA = 0x0e2433;
@@ -8,6 +8,7 @@ const LANE = 0x5fa8c9;
 const INK = 0xe8e2d0;
 const MINE = 0xf2c14e;
 const OTHER = 0xd9734e;
+const BAND = 0xc04060;
 
 /** Draws the coast: ports, roads, sea lanes and caravans, in map metres
  * scaled to the canvas. Clicking asks to watch that spot. */
@@ -60,13 +61,27 @@ export class MapView {
     this.app.stage.addChild(g, labels, this.caravans);
   }
 
-  async render(list: CaravanMsg[], me: string): Promise<void> {
+  /** Metres on the map per canvas pixel. */
+  metresPerPixel(): number {
+    return 1 / this.scale;
+  }
+
+  async render(list: CaravanMsg[], bands: BandMsg[], me: string): Promise<void> {
     await this.ready;
     const s = this.scale;
     this.caravans.removeChildren().forEach((c) => c.destroy());
     const g = new Graphics();
     for (const c of list) {
       g.rect(c.pos.x * s - 4, c.pos.y * s - 4, 8, 8).fill(c.owner === me ? MINE : OTHER);
+    }
+    for (const b of bands) {
+      const x = b.pos.x * s;
+      const y = b.pos.y * s;
+      if (b.owner === me && (b.target.x !== b.pos.x || b.target.y !== b.pos.y)) {
+        g.moveTo(x, y).lineTo(b.target.x * s, b.target.y * s).stroke({ color: BAND, width: 1, alpha: 0.6 });
+      }
+      g.poly([x, y - 7, x + 6, y + 5, x - 6, y + 5]).fill(BAND);
+      if (b.owner === me) g.circle(x, y, 10).stroke({ color: MINE, width: 2 });
     }
     this.caravans.addChild(g);
   }
