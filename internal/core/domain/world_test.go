@@ -121,7 +121,7 @@ func TestCoast(t *testing.T) {
 	if err != nil || there.From != "saltmere" || there.Path[0] != (Point{90_000, 105_000}) {
 		t.Fatalf("reversed route %+v %v", there, err)
 	}
-	if _, err := w.RouteBetween("saltmere", "lotusgate"); !errors.Is(err, ErrNoRoute) {
+	if _, err := w.RouteBetween("saltmere", "tamraghat"); !errors.Is(err, ErrNoRoute) {
 		t.Fatalf("got %v", err)
 	}
 }
