@@ -302,6 +302,9 @@ func (g *Gateway) handle(ctx context.Context, c *client, in Inbound) {
 	case "watch":
 		g.watch(c, in)
 		return
+	case "raise", "steer", "attack", "dock":
+		g.raid(ctx, c, in)
+		return
 	}
 	port, market, ok := g.market(in.Port)
 	if !ok {

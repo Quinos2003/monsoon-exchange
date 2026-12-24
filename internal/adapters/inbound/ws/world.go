@@ -13,6 +13,10 @@ type WorldService interface {
 	Map() domain.World
 	Now() int64
 	Dispatch(ctx context.Context, tick int64, owner, from, to string, cargo map[domain.Asset]int64, escorts int64) (domain.Trip, error)
+	RaiseBand(ctx context.Context, owner, port string) (domain.Band, error)
+	Steer(ctx context.Context, owner string, target domain.Point) (domain.Band, error)
+	Attack(ctx context.Context, tick int64, owner, caravan string) (service.RaidResult, error)
+	Dock(ctx context.Context, tick int64, owner string) (string, map[domain.Asset]int64, error)
 }
 
 // AttachWorld enables caravans: the map is sent after welcome, clients may
@@ -102,15 +106,22 @@ func (g *Gateway) PublishFrame(ctx context.Context, f service.Frame) {
 			zones[id] = append(zones[id], toCaravan(v))
 		}
 	}
+	bands := map[domain.ZoneID][]BandMsg{}
+	for id, bs := range f.Bands {
+		for _, b := range bs {
+			bands[id] = append(bands[id], BandMsg{Owner: b.Owner, Pos: WorldPoint{b.Pos.X, b.Pos.Y}, Target: WorldPoint{b.Target.X, b.Target.Y}})
+		}
+	}
 	g.mu.Lock()
 	for c := range g.clients {
 		if len(c.interest) == 0 {
 			continue
 		}
-		msg := Caravans{Type: TypeCaravans, Tick: f.Tick, Caravans: []Caravan{}}
+		msg := Caravans{Type: TypeCaravans, Tick: f.Tick, Caravans: []Caravan{}, Bands: []BandMsg{}}
 		for _, z := range c.interest {
 			msg.Zones = append(msg.Zones, z.String())
 			msg.Caravans = append(msg.Caravans, zones[z]...)
+			msg.Bands = append(msg.Bands, bands[z]...)
 		}
 		sort.Slice(msg.Caravans, func(i, j int) bool { return msg.Caravans[i].Caravan < msg.Caravans[j].Caravan })
 		g.enqueueLocked(c, msg)
@@ -135,6 +146,84 @@ func (g *Gateway) PublishFrame(ctx context.Context, f service.Frame) {
 		g.mu.Unlock()
 		if _, ok := g.markets[t.Route.To]; ok {
 			g.sendPortBalances(ctx, t.Route.To, t.Owner)
+		}
+	}
+}
+
+func cargoJSON(m map[domain.Asset]int64) map[string]int64 {
+	out := map[string]int64{}
+	for a, n := range m {
+		out[string(a)] = n
+	}
+	return out
+}
+
+func bandMsg(b domain.Band) BandMsg {
+	return BandMsg{Type: TypeBand, Owner: b.Owner, Pos: WorldPoint{b.Pos.X, b.Pos.Y},
+		Target: WorldPoint{b.Target.X, b.Target.Y}, ReadyAt: b.ReadyAt}
+}
+
+// raid handles raise, steer, attack and dock.
+func (g *Gateway) raid(ctx context.Context, c *client, in Inbound) {
+	if g.world == nil {
+		g.fail(c, in.ReqID, CodeBadRequest, nil)
+		return
+	}
+	switch in.Type {
+	case "raise":
+		port, _, ok := g.market(in.Port)
+		if !ok {
+			g.fail(c, in.ReqID, CodeUnknownPort, nil)
+			return
+		}
+		b, err := g.world.RaiseBand(ctx, c.player, port)
+		if err != nil {
+			g.fail(c, in.ReqID, errorCode(err), err)
+			return
+		}
+		g.enqueue(c, bandMsg(b))
+	case "steer":
+		b, err := g.world.Steer(ctx, c.player, domain.Point{X: in.X, Y: in.Y})
+		if err != nil {
+			g.fail(c, in.ReqID, errorCode(err), err)
+			return
+		}
+		g.enqueue(c, bandMsg(b))
+	case "attack":
+		res, err := g.world.Attack(ctx, g.world.Now(), c.player, in.Caravan)
+		if err != nil {
+			g.fail(c, in.ReqID, errorCode(err), err)
+			return
+		}
+		g.enqueue(c, Raid{Type: TypeRaid, ReqID: in.ReqID, Caravan: in.Caravan, Hit: res.Hit, Roll: res.Roll,
+			Loot: cargoJSON(res.Loot), ReadyAt: res.ReadyAt})
+		if res.Hit && len(res.Loot) > 0 {
+			g.notifyRaided(res.Victim, in.Caravan, c.player, res.Loot)
+		}
+	case "dock":
+		// pubMu orders the new balances with market publishes.
+		g.pubMu.Lock()
+		defer g.pubMu.Unlock()
+		port, cargo, err := g.world.Dock(ctx, g.world.Now(), c.player)
+		if err != nil {
+			g.fail(c, in.ReqID, errorCode(err), err)
+			return
+		}
+		g.enqueue(c, Docked{Type: TypeDocked, ReqID: in.ReqID, Port: port, Cargo: cargoJSON(cargo)})
+		if _, ok := g.markets[port]; ok {
+			g.sendPortBalances(ctx, port, c.player)
+		}
+	}
+}
+
+// notifyRaided tells owner that caravan lost loot to raider.
+func (g *Gateway) notifyRaided(owner, caravan, raider string, loot map[domain.Asset]int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	msg := Raided{Type: TypeRaided, Caravan: caravan, By: raider, Loot: cargoJSON(loot)}
+	for c := range g.clients {
+		if c.player == owner {
+			g.enqueueLocked(c, msg)
 		}
 	}
 }
