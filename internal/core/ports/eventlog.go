@@ -27,3 +27,9 @@ type MarketRecord struct {
 type EventLog interface {
 	Append(ctx context.Context, rec MarketRecord) error
 }
+
+// EventLogReader reads back one epoch's records for one book, in the order
+// they were appended. Audits use it to replay an epoch.
+type EventLogReader interface {
+	Records(ctx context.Context, port string, epoch int64, good domain.Asset) ([]MarketRecord, error)
+}
