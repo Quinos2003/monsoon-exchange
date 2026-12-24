@@ -23,7 +23,8 @@ func Run(t *testing.T, newStore func(t *testing.T) ports.TripStore) {
 	t.Run("ConcurrentCreateUnique", func(t *testing.T) { concurrentCreate(t, newStore(t)) })
 }
 
-func sample() domain.Trip {
+// Sample returns a valid trip for store tests.
+func Sample() domain.Trip {
 	route, err := domain.Coast().RouteBetween("saltmere", "kaveri")
 	if err != nil {
 		panic(err)
@@ -34,7 +35,7 @@ func sample() domain.Trip {
 }
 
 func roundTrip(t *testing.T, s ports.TripStore) {
-	in := sample()
+	in := Sample()
 	id, err := s.Create(ctx, in)
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +49,7 @@ func roundTrip(t *testing.T, s ports.TripStore) {
 	if err != nil || len(recs) != 1 {
 		t.Fatalf("active %v %v", recs, err)
 	}
-	want := sample()
+	want := Sample()
 	want.Caravan = id
 	if !reflect.DeepEqual(recs[0], ports.TripRecord{Trip: want, Status: ports.TripLoading}) {
 		t.Fatalf("got %+v\nwant %+v", recs[0], want)
@@ -61,7 +62,7 @@ func roundTrip(t *testing.T, s ports.TripStore) {
 func lifecycle(t *testing.T, s ports.TripStore) {
 	ids := map[string]bool{}
 	for range 4 {
-		id, err := s.Create(ctx, sample())
+		id, err := s.Create(ctx, Sample())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -94,7 +95,7 @@ func lifecycle(t *testing.T, s ports.TripStore) {
 		t.Fatalf("active %v, want %v", got, want)
 	}
 	// Ids stay unique after final statuses.
-	id, _ := s.Create(ctx, sample())
+	id, _ := s.Create(ctx, Sample())
 	if ids[id] {
 		t.Fatalf("id %s reused", id)
 	}
