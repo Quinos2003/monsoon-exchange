@@ -23,6 +23,9 @@ Goods are fungible units (`RICE`, `SALT`, `IRON`, ...). Coins (`COIN`) are the c
 - **Trade.** Every port runs its own exchange: one order book per good, quoted in coins. Players post limit orders or take liquidity with market orders. Trades settle instantly against the player's account at that port.
 - **Haul.** Goods and coins sit at a port. To sell rice in Ambergate you must carry it there: load a caravan (land) or ship (sea), pick a route and depart. The caravan moves across the map in real time.
 - **Raid.** Caravans on the road are visible to nearby players. A raider who catches a caravan can attack; the server decides hits and outcomes. Lost cargo moves to the raider through the ledger, like any other transfer. Escorts (hired or guild members) travel alongside to defend.
+  - Each player may raise one band at a port and steer it across the map; it moves 18 m per tick, faster than any caravan, and its position is server state.
+  - An attack needs the band within 600 m of the caravan at the current tick and off cooldown. The roll is a hash of band, caravan and tick (no RNG), and hits with chance strength / (strength + defence): band strength 3, caravan defence 1 + 2 per escort (up to 5, 25 coins each, paid in the same entry as the load).
+  - A hit moves a quarter of each carried good (at least one unit) from the caravan's cargo to the band's cargo in one `loot` entry and starts a 1 s cooldown; a miss stuns the band for 5 s. A band unloads its cargo by docking within 1 km of a port. Caravans unload whatever is left on arrival.
 - **Guilds.** Players form guilds with a shared treasury. Guilds contest ports; the controlling guild sets a trade tax (capped) on that port's exchange and collects it.
 - **Seasons.** The monsoon cycles through dry, pre-monsoon, monsoon and retreat. Sea lanes close or open, land routes flood, and production shifts, which moves prices.
 
