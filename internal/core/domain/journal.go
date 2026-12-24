@@ -49,9 +49,12 @@ const (
 	EntryTrade   = "trade"
 	EntryHold    = "hold"
 	EntryRelease = "release"
+	EntryLoad    = "load"
+	EntryUnload  = "unload"
 )
 
-var knownKinds = map[string]bool{EntryMint: true, EntryTrade: true, EntryHold: true, EntryRelease: true}
+var knownKinds = map[string]bool{EntryMint: true, EntryTrade: true, EntryHold: true, EntryRelease: true,
+	EntryLoad: true, EntryUnload: true}
 
 // MaxPostings caps the size of a single entry.
 const MaxPostings = 64
@@ -150,6 +153,7 @@ func (e JournalEntry) checkBalanced() error {
 //   - hold: one player's spendable account to the same player's hold
 //     account at the same port.
 //   - release: the reverse of hold.
+//   - load and unload: see checkCargo.
 func (e JournalEntry) checkKind(ps []parsed) error {
 	bad := func(p parsed, why string) error {
 		return fmt.Errorf("%w: %s entry cannot %s %s: %s", ErrInvalidEntry, e.Kind, verb(p.Posting), p.Account, why)
@@ -166,6 +170,8 @@ func (e JournalEntry) checkKind(ps []parsed) error {
 		}
 	case EntryTrade:
 		return e.checkTrade(ps)
+	case EntryLoad, EntryUnload:
+		return e.checkCargo(ps)
 	case EntryHold, EntryRelease:
 		from, to := KindPlayer, KindHold
 		if e.Kind == EntryRelease {
@@ -245,6 +251,37 @@ func (e JournalEntry) checkTrade(ps []parsed) error {
 		}
 		if coinSign == 0 || goodSign == 0 || coinSign == goodSign {
 			return fail("must have each player pay one asset and receive the other")
+		}
+	}
+	return nil
+}
+
+// checkCargo requires that a load moves assets from exactly one player
+// account into exactly one cargo account of the same player, and an unload
+// the reverse. Which port a caravan may load or unload at is the world's
+// rule, not the ledger's; the ledger only guarantees cargo never changes
+// hands this way.
+func (e JournalEntry) checkCargo(ps []parsed) error {
+	fail := func(why string) error { return fmt.Errorf("%w: %s %s", ErrInvalidEntry, e.Kind, why) }
+	from, to := KindPlayer, KindCargo
+	if e.Kind == EntryUnload {
+		from, to = KindCargo, KindPlayer
+	}
+	var src, dst AccountID
+	for _, p := range ps {
+		want, side := to, &dst
+		if p.Amount < 0 {
+			want, side = from, &src
+		}
+		if p.acct.Kind != want {
+			return fail(fmt.Sprintf("cannot %s %s: wrong account kind", verb(p.Posting), p.Account))
+		}
+		if *side != "" && *side != p.Account {
+			return fail("moves between exactly two accounts")
+		}
+		*side = p.Account
+		if p.acct.Owner != ps[0].acct.Owner {
+			return fail("stays with one player")
 		}
 	}
 	return nil
@@ -423,6 +460,30 @@ func (f Fill) Entry(key string) (JournalEntry, error) {
 			{Account: src(f.Seller, f.SellerFromHold), Asset: f.Good, Amount: -f.Qty},
 			{Account: PlayerAccount(f.Port, f.Buyer), Asset: f.Good, Amount: f.Qty},
 		},
+	}
+	return e, e.Validate()
+}
+
+// CargoEntry builds the load (onto the caravan at port) or unload (off it at
+// port) entry moving goods between player's account at port and the
+// caravan's cargo account. kind is EntryLoad or EntryUnload.
+func CargoEntry(key, kind, port, player, caravan string, goods map[Asset]int64) (JournalEntry, error) {
+	from, to := PlayerAccount(port, player), CargoAccount(player, caravan)
+	if kind == EntryUnload {
+		from, to = to, from
+	}
+	assets := make([]Asset, 0, len(goods))
+	for a := range goods {
+		assets = append(assets, a)
+	}
+	sort.Slice(assets, func(i, j int) bool { return assets[i] < assets[j] })
+	e := JournalEntry{IdempotencyKey: key, Kind: kind}
+	for _, a := range assets {
+		n := goods[a]
+		if n <= 0 {
+			return JournalEntry{}, fmt.Errorf("%w: %s amount must be positive, got %d", ErrInvalidEntry, a, n)
+		}
+		e.Postings = append(e.Postings, Posting{from, a, -n}, Posting{to, a, n})
 	}
 	return e, e.Validate()
 }
