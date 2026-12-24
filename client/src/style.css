@@ -26,3 +26,6 @@ button { padding: 6px 12px; background: #d9734e; color: #08161f; border: 0; bord
 .error { color: #d9734e; }
 #login-form input { display: block; width: 100%; margin-bottom: 8px; }
 #secret-value { display: block; word-break: break-all; user-select: all; font-size: 12px; }
+#map { padding: 8px; font-family: Menlo, monospace; font-size: 12px; }
+#map canvas { display: block; margin-top: 4px; cursor: crosshair; }
+select { background: #08161f; color: inherit; border: 1px solid #1f3d52; border-radius: 4px; padding: 4px; }

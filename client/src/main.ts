@@ -1,5 +1,6 @@
 import "./style.css";
 import { BookView } from "./bookview";
+import { MapView } from "./mapview";
 import { formatCoins, parseCoins, parseQty } from "./money";
 import { Connection, type Level, type Outbound } from "./protocol";
 
@@ -32,6 +33,7 @@ const state = {
 
 let conn: Connection | null = null;
 let view: BookView | null = null;
+let map: MapView | null = null;
 
 function wsURL(): string {
   const configured = import.meta.env.VITE_WS_URL as string | undefined;
@@ -62,6 +64,7 @@ function renderPorts(): void {
         renderGoods();
         renderBook();
         renderBalances();
+        renderDispatch();
       };
       return li;
     }),
@@ -142,6 +145,21 @@ function onMessage(m: Outbound): void {
       renderPorts();
       renderGoods();
       break;
+    case "world":
+      void map?.setWorld(m);
+      renderDispatch();
+      break;
+    case "caravans":
+      void map?.render(m.caravans, state.player);
+      $("caravan-count").textContent = `${m.caravans.length} caravans in view`;
+      break;
+    case "dispatched":
+      tape(`caravan ${m.caravan} left ${m.from} for ${m.to}`);
+      $("dispatch-msg").textContent = `${m.caravan} on the way, ${Math.ceil((m.arrive - m.depart) / 20)} s`;
+      break;
+    case "arrival":
+      tape(`caravan ${m.caravan} unloaded ${Object.entries(m.cargo).map(([a, n]) => `${n} ${a}`).join(", ")} at ${m.to}`);
+      break;
     case "balances":
       state.balances.set(m.port, { spendable: m.spendable, held: m.held });
       if (m.port === state.port) renderBalances();
@@ -189,6 +207,7 @@ function onMessage(m: Outbound): void {
         }
         if (m.code === "name-taken" || m.code === "bad-credentials") $("secret").focus();
       }
+      else if (m.reqId?.startsWith("d")) $("dispatch-msg").textContent = `${m.code}: ${m.message}`;
       else $("order-msg").textContent = `${m.code}: ${m.message}`;
       break;
   }
@@ -215,6 +234,7 @@ async function login(name: string, typedSecret: string): Promise<void> {
     return;
   }
   view ??= new BookView($("stage"));
+  map ??= new MapView($("map"), (x, y) => conn?.send({ type: "watch", x, y }));
   const saved = localStorage.getItem(secretKey(name));
   const secret = typedSecret || saved || undefined;
   lastName = name;
@@ -253,4 +273,22 @@ $("order-form").addEventListener("submit", (ev) => {
     conn?.send(msg);
   }
   $("order-msg").textContent = "sent";
+});
+
+function renderDispatch(): void {
+  const to = $<HTMLSelectElement>("dispatch-to");
+  to.replaceChildren(...state.ports.filter((p) => p !== state.port).map((p) => new Option(p, p)));
+  const good = $<HTMLSelectElement>("dispatch-good");
+  if (good.options.length === 0) good.replaceChildren(...state.goods.map((g) => new Option(g, g)));
+  $("dispatch-from").textContent = state.port;
+}
+
+$("dispatch-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const qty = parseQty($<HTMLInputElement>("dispatch-qty").value);
+  if (qty === null) return void ($("dispatch-msg").textContent = "quantity must be a whole number above 0");
+  const good = $<HTMLSelectElement>("dispatch-good").value;
+  const reqId = `d${++state.reqSeq}`;
+  conn?.send({ type: "dispatch", reqId, from: state.port, to: $<HTMLSelectElement>("dispatch-to").value, cargo: { [good]: qty } });
+  $("dispatch-msg").textContent = "loading";
 });

@@ -18,7 +18,36 @@ export interface EngineEvent {
   replayed?: boolean;
 }
 
+export interface Pt {
+  x: number;
+  y: number;
+}
+
+export interface WorldMsg {
+  type: "world";
+  width: number;
+  height: number;
+  zoneSize: number;
+  ticksPerSecond: number;
+  ports: { name: string; pos: Pt }[];
+  routes: { from: string; to: string; sea: boolean; path: Pt[] }[];
+}
+
+export interface CaravanMsg {
+  caravan: string;
+  owner: string;
+  from: string;
+  to: string;
+  pos: Pt;
+  travelled: number;
+  length: number;
+}
+
 export type Outbound =
+  | WorldMsg
+  | { type: "caravans"; tick: number; zones: string[]; caravans: CaravanMsg[] }
+  | { type: "dispatched"; reqId: string; caravan: string; from: string; to: string; depart: number; arrive: number }
+  | { type: "arrival"; caravan: string; to: string; cargo: Record<string, number> }
   | { type: "welcome"; player: string; secret?: string; port: string; ports: string[]; goods: string[] }
   | { type: "balances"; port: string; spendable: Record<string, number>; held: Record<string, number> }
   | { type: "book"; port: string; good: string; bids: Level[]; asks: Level[] }
@@ -59,7 +88,20 @@ export interface CancelMsg {
 }
 
 /** hello without a secret registers a new name; with one it logs in. */
-export type Inbound = { type: "hello"; player: string; secret?: string } | PlaceMsg | CancelMsg;
+export interface DispatchMsg {
+  type: "dispatch";
+  reqId: string;
+  from: string;
+  to: string;
+  cargo: Record<string, number>;
+}
+
+export type Inbound =
+  | { type: "hello"; player: string; secret?: string }
+  | PlaceMsg
+  | CancelMsg
+  | DispatchMsg
+  | { type: "watch"; x: number; y: number };
 
 /** A thin socket wrapper that reconnects are left to the caller for. */
 export class Connection {
