@@ -128,3 +128,29 @@ func TestTakerBudgetsFromBestAsk(t *testing.T) {
 		t.Fatalf("one-sided taker: %d buys of %d", buys, len(m.places))
 	}
 }
+
+func TestMakerRequotesEveryNSteps(t *testing.T) {
+	m := &fakeMarket{}
+	b := NewMarketMaker(m, "mm", domain.Rice, 1000, 1)
+	b.Every = 3
+	counts := []int{}
+	for range 6 {
+		if err := b.Step(ctx); err != nil {
+			t.Fatal(err)
+		}
+		counts = append(counts, len(m.places))
+	}
+	// Quotes on the first step (nothing rests), then on steps 3 and 6.
+	if counts[0] == 0 || counts[1] != counts[0] || counts[2] == counts[1] || counts[4] != counts[3] || counts[5] == counts[4] {
+		t.Fatalf("place counts by step %v", counts)
+	}
+}
+
+func TestPortFair(t *testing.T) {
+	if PortFair("kaveri", domain.Rice) >= PortFair("tamarind", domain.Rice) {
+		t.Fatal("rice should be cheaper where it grows")
+	}
+	if PortFair("nowhere", domain.Salt) != FairPrices[domain.Salt] {
+		t.Fatal("unknown port should use the base price")
+	}
+}
