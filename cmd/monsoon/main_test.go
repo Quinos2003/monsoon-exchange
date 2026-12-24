@@ -197,7 +197,7 @@ func TestCannotHijackAName(t *testing.T) {
 	if e := thief.next(ws.TypeError); e["code"] != ws.CodeNeedHello {
 		t.Fatalf("cancel got %v", e)
 	}
-	if _, asks, _ := a.exchange.Depth(domain.Rice, 1); len(asks) != 1 || asks[0].Qty != 4 {
+	if _, asks, _ := a.exchanges[Port].Depth(domain.Rice, 1); len(asks) != 1 || asks[0].Qty != 4 {
 		t.Fatalf("victim's order gone: %v", asks)
 	}
 
@@ -288,7 +288,7 @@ func TestConcurrentClientsSeeOneOrder(t *testing.T) {
 				case ws.TypeTrade:
 					r.seqs = append(r.seqs, uint64(m["seq"].(float64)))
 				case ws.TypeBook:
-					if m["good"] == "RICE" {
+					if m["good"] == "RICE" && m["port"] == Port {
 						r.book = m
 					}
 				case ws.TypeError:
@@ -328,7 +328,7 @@ func TestConcurrentClientsSeeOneOrder(t *testing.T) {
 	}
 	done.Wait()
 
-	bids, asks, err := a.exchange.Depth(domain.Rice, 10)
+	bids, asks, err := a.exchanges[Port].Depth(domain.Rice, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +446,7 @@ func TestRestartReleasesOrphanHolds(t *testing.T) {
 	if _, err := first.ledger.Post(ctx, "test", grant); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := first.exchange.Place(ctx, domain.Rice, domain.PlaceOrder{Player: "asha", ClientOrderID: "x",
+	if _, err := first.exchanges[Port].Place(ctx, domain.Rice, domain.PlaceOrder{Player: "asha", ClientOrderID: "x",
 		Side: domain.Buy, Type: domain.Limit, Price: 100, Qty: 7}); err != nil {
 		t.Fatal(err)
 	}
@@ -482,7 +482,7 @@ func TestBotsProvideLiquidity(t *testing.T) {
 		}
 	}
 	for _, g := range []domain.Asset{domain.Rice, domain.Indigo} {
-		bids, asks, err := a.exchange.Depth(g, 0)
+		bids, asks, err := a.exchanges[Port].Depth(g, 0)
 		if err != nil || len(bids) == 0 || len(asks) == 0 {
 			t.Fatalf("%s depth %v %v %v", g, bids, asks, err)
 		}
@@ -505,8 +505,34 @@ func TestBotsProvideLiquidity(t *testing.T) {
 func TestBotNamesCannotBeClaimed(t *testing.T) {
 	srv, _ := newServer(t, config{})
 	c := dial(t, srv)
-	c.send(ws.Inbound{Type: "hello", Player: "mm-rice"})
+	c.send(ws.Inbound{Type: "hello", Player: "mm-kaveri-rice"})
 	if e := c.next(ws.TypeError); e["code"] != ws.CodeNameTaken {
 		t.Fatalf("got %v", e)
+	}
+}
+
+// TestGoodsAreLocalToPorts: every coast port has its own exchange, and a
+// purse granted at the home port cannot be sold elsewhere.
+func TestGoodsAreLocalToPorts(t *testing.T) {
+	srv, a := newServer(t, withFaucet)
+	c := dial(t, srv)
+	c.send(ws.Inbound{Type: "hello", Player: "asha"})
+	w := c.next(ws.TypeWelcome)
+	if ps := w["ports"].([]any); len(ps) != len(domain.Coast().Ports) || ps[0] != Port || len(a.exchanges) != len(ps) {
+		t.Fatalf("ports %v", ps)
+	}
+	sell := ws.Inbound{Type: "place", ReqID: "1", Port: "saltmere", Good: "RICE", COID: "s", Side: "sell", OrderType: "limit", Price: 900, Qty: 1}
+	c.send(sell)
+	if ev := c.next(ws.TypeAck)["events"].([]any)[0].(map[string]any); ev["reason"] != "insufficient-funds" {
+		t.Fatalf("sold rice at saltmere that is in kaveri: %v", ev)
+	}
+	sell.ReqID, sell.Port = "2", Port
+	c.send(sell)
+	ack := c.next(ws.TypeAck)
+	if ev := ack["events"].([]any)[1].(map[string]any); ev["kind"] != "rested" {
+		t.Fatalf("home sell %v", ack)
+	}
+	if _, asks, _ := a.exchanges["saltmere"].Depth(domain.Rice, 1); len(asks) != 0 {
+		t.Fatal("order leaked to saltmere's book")
 	}
 }
