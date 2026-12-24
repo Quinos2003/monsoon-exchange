@@ -23,6 +23,7 @@ type Trip struct {
 	Depart  int64 // tick
 	Speed   int64 // metres per tick
 	Cargo   map[Asset]int64
+	Escorts int64 // hired guards; see CaravanDefense
 }
 
 // Validate checks the trip's identity, speed and cargo.
@@ -41,6 +42,8 @@ func (t Trip) Validate() error {
 		return bad("route")
 	case len(t.Cargo) == 0:
 		return bad("empty cargo")
+	case t.Escorts < 0 || t.Escorts > MaxEscorts:
+		return bad("escorts")
 	}
 	for a, n := range t.Cargo {
 		if a.Validate() != nil || n <= 0 {

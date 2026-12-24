@@ -55,9 +55,9 @@ func (s *TripStore) Create(ctx context.Context, t domain.Trip) (string, error) {
 		return "", err
 	}
 	var id int64
-	err = s.pool.QueryRow(ctx, `INSERT INTO trips (owner, route_from, route_to, sea, path, depart, speed, cargo, status)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'loading') RETURNING id`,
-		t.Owner, t.Route.From, t.Route.To, t.Route.Sea, pathJSON, t.Depart, t.Speed, cargoJSON).Scan(&id)
+	err = s.pool.QueryRow(ctx, `INSERT INTO trips (owner, route_from, route_to, sea, path, depart, speed, cargo, escorts, status)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'loading') RETURNING id`,
+		t.Owner, t.Route.From, t.Route.To, t.Route.Sea, pathJSON, t.Depart, t.Speed, cargoJSON, t.Escorts).Scan(&id)
 	if err != nil {
 		return "", err
 	}
@@ -82,7 +82,7 @@ func (s *TripStore) SetStatus(ctx context.Context, caravan string, status ports.
 
 // Active implements ports.TripStore.
 func (s *TripStore) Active(ctx context.Context) ([]ports.TripRecord, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, owner, route_from, route_to, sea, path, depart, speed, cargo, status
+	rows, err := s.pool.Query(ctx, `SELECT id, owner, route_from, route_to, sea, path, depart, speed, cargo, escorts, status
 		FROM trips WHERE status IN ('loading', 'travelling') ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -97,7 +97,7 @@ func (s *TripStore) Active(ctx context.Context) ([]ports.TripRecord, error) {
 			status              string
 		)
 		if err := rows.Scan(&id, &t.Owner, &t.Route.From, &t.Route.To, &t.Route.Sea, &pathJSON,
-			&t.Depart, &t.Speed, &cargoJSON, &status); err != nil {
+			&t.Depart, &t.Speed, &cargoJSON, &t.Escorts, &status); err != nil {
 			return nil, err
 		}
 		var path []pointRow

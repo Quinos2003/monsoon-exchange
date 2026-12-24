@@ -29,7 +29,7 @@ func Sample() domain.Trip {
 	}
 	route.Sea = true
 	return domain.Trip{Caravan: "ignored", Owner: "asha", Route: route, Depart: 12345, Speed: 9,
-		Cargo: map[domain.Asset]int64{domain.Rice: 5, domain.Coin: 700}}
+		Cargo: map[domain.Asset]int64{domain.Rice: 5, domain.Coin: 700}, Escorts: 2}
 }
 
 func roundTrip(t *testing.T, s ports.TripStore) {
@@ -52,7 +52,7 @@ func roundTrip(t *testing.T, s ports.TripStore) {
 	if !reflect.DeepEqual(recs[0], ports.TripRecord{Trip: want, Status: ports.TripLoading}) {
 		t.Fatalf("got %+v\nwant %+v", recs[0], want)
 	}
-	if reflect.ValueOf(want).NumField() != 6 || reflect.ValueOf(want.Route).NumField() != 4 {
+	if reflect.ValueOf(want).NumField() != 7 || reflect.ValueOf(want.Route).NumField() != 4 {
 		t.Fatal("domain.Trip or Route gained a field: add it to the sample and the adapters")
 	}
 }
