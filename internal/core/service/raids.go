@@ -30,6 +30,7 @@ const bandSaveEvery = 5 * domain.TicksPerSecond
 
 // RaidResult is the outcome of one attack.
 type RaidResult struct {
+	Victim  string // the caravan's owner
 	Hit     bool
 	Roll    int64
 	Loot    map[domain.Asset]int64
@@ -166,7 +167,7 @@ func (x *World) Attack(ctx context.Context, tick int64, owner, caravan string) (
 	case b.Pos.Dist(trip.Position(tick)) > domain.RaidRange:
 		return RaidResult{}, ErrOutOfRange
 	}
-	res := RaidResult{Roll: domain.RaidRoll(owner, caravan, tick)}
+	res := RaidResult{Victim: trip.Owner, Roll: domain.RaidRoll(owner, caravan, tick)}
 	res.Hit = domain.RaidHits(res.Roll, domain.BandStrength, domain.CaravanDefense(trip.Escorts))
 	res.ReadyAt = tick + domain.RepelStun
 	if res.Hit {
