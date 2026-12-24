@@ -28,6 +28,8 @@ const (
 	BandStrength = 3
 	// MaxEscorts caps escorts per caravan.
 	MaxEscorts = 5
+	// EscortFee is the coin (in cowries) paid per escort, once, at loading.
+	EscortFee = 25 * CowriesPerCoin
 )
 
 // CaravanDefense is a caravan's defence rating with escorts hired.

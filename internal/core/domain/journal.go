@@ -262,7 +262,8 @@ func (e JournalEntry) checkTrade(ps []parsed) error {
 
 // checkCargo requires that a load moves assets from exactly one player
 // account into exactly one cargo account of the same player, and an unload
-// the reverse. Which port a caravan may load or unload at is the world's
+// the reverse. A load may also pay an escort fee in coin to EscortSink, so
+// hiring guards and loading are one atomic entry. Which port a caravan may load or unload at is the world's
 // rule, not the ledger's; the ledger only guarantees cargo never changes
 // hands this way.
 func (e JournalEntry) checkCargo(ps []parsed) error {
@@ -272,7 +273,11 @@ func (e JournalEntry) checkCargo(ps []parsed) error {
 		from, to = KindCargo, KindPlayer
 	}
 	var src, dst AccountID
+	owner := ""
 	for _, p := range ps {
+		if e.Kind == EntryLoad && p.Account == EscortSink && p.Asset == Coin && p.Amount > 0 {
+			continue // the escort fee, paid in coin by the loading player
+		}
 		want, side := to, &dst
 		if p.Amount < 0 {
 			want, side = from, &src
@@ -284,9 +289,15 @@ func (e JournalEntry) checkCargo(ps []parsed) error {
 			return fail("moves between exactly two accounts")
 		}
 		*side = p.Account
-		if p.acct.Owner != ps[0].acct.Owner {
+		if owner == "" {
+			owner = p.acct.Owner
+		}
+		if p.acct.Owner != owner {
 			return fail("stays with one player")
 		}
+	}
+	if src == "" || dst == "" {
+		return fail("moves cargo between a port and a caravan")
 	}
 	return nil
 }
@@ -494,6 +505,31 @@ func (f Fill) Entry(key string) (JournalEntry, error) {
 			{Account: PlayerAccount(f.Port, f.Buyer), Asset: f.Good, Amount: f.Qty},
 		},
 	}
+	return e, e.Validate()
+}
+
+// EscortSink is where escort fees go.
+var EscortSink = SystemAccount("escorts")
+
+// WithEscortFee adds an escort fee of coin, paid by the loading player, to
+// a load entry.
+func (e JournalEntry) WithEscortFee(port, player string, coin int64) (JournalEntry, error) {
+	if e.Kind != EntryLoad || coin <= 0 {
+		return JournalEntry{}, fmt.Errorf("%w: escort fee needs a load and a positive fee", ErrInvalidEntry)
+	}
+	ps := append([]Posting(nil), e.Postings...)
+	from := PlayerAccount(port, player)
+	merged := false
+	for i := range ps {
+		if ps[i].Account == from && ps[i].Asset == Coin {
+			ps[i].Amount -= coin // also loading coin: one posting per balance
+			merged = true
+		}
+	}
+	if !merged {
+		ps = append(ps, Posting{from, Coin, -coin})
+	}
+	e.Postings = append(ps, Posting{EscortSink, Coin, coin})
 	return e, e.Validate()
 }
 

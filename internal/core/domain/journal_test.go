@@ -115,6 +115,13 @@ func TestKindRules(t *testing.T) {
 		{"trade with cargo", entry(EntryTrade, Posting{ashaC1, Coin, -5}, Posting{ravi, Coin, 5}, Posting{ravi, Rice, -1}, Posting{asha, Rice, 1}), false},
 		{"hold into cargo", entry(EntryHold, Posting{asha, Coin, -5}, Posting{ashaC1, Coin, 5}), false},
 		{"mint into cargo", entry(EntryMint, Posting{Mint, Rice, -5}, Posting{ashaC1, Rice, 5}), false},
+		{"load with escort fee", entry(EntryLoad, Posting{asha, Rice, -5}, Posting{ashaC1, Rice, 5}, Posting{asha, Coin, -40}, Posting{EscortSink, Coin, 40}), true},
+		{"fee only", entry(EntryLoad, Posting{asha, Coin, -40}, Posting{EscortSink, Coin, 40}), false},
+		{"fee in rice", entry(EntryLoad, Posting{asha, Rice, -7}, Posting{ashaC1, Rice, 5}, Posting{EscortSink, Rice, 2}), false},
+		{"fee paid by other", entry(EntryLoad, Posting{asha, Rice, -5}, Posting{ashaC1, Rice, 5}, Posting{ravi, Coin, -40}, Posting{EscortSink, Coin, 40}), false},
+		{"fee to other sink", entry(EntryLoad, Posting{asha, Rice, -5}, Posting{ashaC1, Rice, 5}, Posting{asha, Coin, -40}, Posting{sink, Coin, 40}), false},
+		{"fee on unload", entry(EntryUnload, Posting{ashaC1, Rice, -5}, Posting{asha, Rice, 5}, Posting{asha, Coin, -40}, Posting{EscortSink, Coin, 40}), false},
+		{"refund from sink", entry(EntryLoad, Posting{EscortSink, Coin, -40}, Posting{ashaC1, Coin, 40}), false},
 	}
 	for _, c := range cases {
 		err := c.e.Validate()
@@ -532,5 +539,25 @@ func TestCargoEntry(t *testing.T) {
 	}
 	if bal[BalanceKey{asha, Rice}] != 0 || bal[BalanceKey{ashaC1, Rice}] != 0 || bal[BalanceKey{ashaSalt, Rice}] != 5 {
 		t.Fatalf("balances %v", bal)
+	}
+}
+
+func TestWithEscortFee(t *testing.T) {
+	load, _ := CargoEntry("load:c1", EntryLoad, "kaveri", "asha", "c1", map[Asset]int64{Rice: 5})
+	e, err := load.WithEscortFee("kaveri", "asha", 400)
+	if err != nil || len(e.Postings) != 4 {
+		t.Fatalf("%+v %v", e, err)
+	}
+	coinLoad, _ := CargoEntry("load:c2", EntryLoad, "kaveri", "asha", "c2", map[Asset]int64{Coin: 100})
+	e, err = coinLoad.WithEscortFee("kaveri", "asha", 400)
+	if err != nil || len(e.Postings) != 3 || e.Postings[0] != (Posting{asha, Coin, -500}) {
+		t.Fatalf("merged coin %+v %v", e, err)
+	}
+	if _, err := load.WithEscortFee("kaveri", "asha", 0); err == nil {
+		t.Fatal("zero fee")
+	}
+	unload, _ := CargoEntry("u", EntryUnload, "kaveri", "asha", "c1", map[Asset]int64{Rice: 5})
+	if _, err := unload.WithEscortFee("kaveri", "asha", 10); err == nil {
+		t.Fatal("fee on unload")
 	}
 }
