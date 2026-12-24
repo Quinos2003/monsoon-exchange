@@ -4,6 +4,7 @@
 
 # go
 /bin/
+/monsoon
 *.test
 *.out
 coverage.*
