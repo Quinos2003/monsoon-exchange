@@ -8,11 +8,12 @@ import (
 	"github.com/Quinos2003/monsoon-exchange/internal/core/service"
 )
 
-// Inbound is any client message. Type selects which fields matter.
+// Inbound is any client message. Type selects which fields matter. Place
+// and cancel without a port go to the home port.
 //
 //	{"type":"hello","player":"asha"}                      register a new name
 //	{"type":"hello","player":"asha","secret":"<base64url>"} log in
-//	{"type":"place","reqId":"1","good":"RICE","coid":"c1","side":"buy","orderType":"limit","price":120,"qty":5}
+//	{"type":"place","reqId":"1","port":"kaveri","good":"RICE","coid":"c1","side":"buy","orderType":"limit","price":120,"qty":5}
 //	{"type":"place","reqId":"2","good":"RICE","coid":"c2","side":"buy","orderType":"market","qty":5,"budget":900}
 //	{"type":"cancel","reqId":"3","good":"RICE","orderId":7}
 type Inbound struct {
@@ -20,6 +21,7 @@ type Inbound struct {
 	ReqID     string `json:"reqId,omitempty"`
 	Player    string `json:"player,omitempty"`
 	Secret    string `json:"secret,omitempty"`
+	Port      string `json:"port,omitempty"`
 	Good      string `json:"good,omitempty"`
 	COID      string `json:"coid,omitempty"`
 	Side      string `json:"side,omitempty"`
@@ -47,13 +49,16 @@ type Welcome struct {
 	Type   string   `json:"type"`
 	Player string   `json:"player"`
 	Secret string   `json:"secret,omitempty"`
-	Port   string   `json:"port"`
+	Port   string   `json:"port"`  // home port
+	Ports  []string `json:"ports"` // every port, home first
 	Goods  []string `json:"goods"`
 }
 
-// Balances is a player's spendable and reserved holdings in minor units.
+// Balances is a player's spendable and reserved holdings at one port, in
+// minor units.
 type Balances struct {
 	Type      string           `json:"type"`
+	Port      string           `json:"port"`
 	Spendable map[string]int64 `json:"spendable"`
 	Held      map[string]int64 `json:"held"`
 }
@@ -68,6 +73,7 @@ type Level struct {
 // Book is a depth snapshot for one good, best levels first.
 type Book struct {
 	Type string  `json:"type"`
+	Port string  `json:"port"`
 	Good string  `json:"good"`
 	Bids []Level `json:"bids"`
 	Asks []Level `json:"asks"`
@@ -96,6 +102,7 @@ type Ack struct {
 // Trade is the public print of a fill. Side is the taker's side.
 type Trade struct {
 	Type  string `json:"type"`
+	Port  string `json:"port"`
 	Good  string `json:"good"`
 	Seq   uint64 `json:"seq"`
 	Price int64  `json:"price"`
@@ -107,6 +114,7 @@ type Trade struct {
 // fill's price and qty, and how much of the order is still unfilled.
 type Fill struct {
 	Type      string `json:"type"`
+	Port      string `json:"port"`
 	Good      string `json:"good"`
 	Seq       uint64 `json:"seq"`
 	OrderID   uint64 `json:"orderId"`
@@ -132,6 +140,7 @@ const (
 	CodeFunds              = "insufficient-funds"
 	CodeConflict           = "idempotency-conflict"
 	CodeUnknownGood        = "unknown-good"
+	CodeUnknownPort        = "unknown-port"
 	CodeHalted             = "halted"
 	CodeInvalidPlayer      = "invalid-player"
 	CodeNameTaken          = "name-taken"
@@ -147,6 +156,7 @@ var codeMessages = map[string]string{
 	CodeFunds:              "not enough funds",
 	CodeConflict:           "client order id already used for a different order",
 	CodeUnknownGood:        "no market for that good",
+	CodeUnknownPort:        "no such port",
 	CodeHalted:             "market halted",
 	CodeInvalidPlayer:      "names are 1-64 of a-z, 0-9, - or _",
 	CodeNameTaken:          "that name is taken; log in with its secret",
