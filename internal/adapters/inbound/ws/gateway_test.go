@@ -18,13 +18,21 @@ import (
 )
 
 type fakeMarket struct {
+	port      string
+	calls     int
 	evs       []domain.Event
 	err       error
 	remaining int64
 }
 
-func (f *fakeMarket) Port() string { return "kaveri" }
+func (f *fakeMarket) Port() string {
+	if f.port == "" {
+		return "kaveri"
+	}
+	return f.port
+}
 func (f *fakeMarket) Place(context.Context, domain.Asset, domain.PlaceOrder) ([]domain.Event, error) {
+	f.calls++
 	return f.evs, f.err
 }
 func (f *fakeMarket) Cancel(context.Context, domain.Asset, domain.CancelOrder) ([]domain.Event, error) {
@@ -67,7 +75,7 @@ type testClock struct{ t time.Time }
 func (c *testClock) now() time.Time { return c.t }
 
 func newTestGateway(m *fakeMarket) (*Gateway, *testClock) {
-	g := New(m, fakeAccounts{}, fakeAuth{}, []domain.Asset{domain.Rice}, Config{},
+	g := New([]Market{m}, fakeAccounts{}, fakeAuth{}, []domain.Asset{domain.Rice}, Config{},
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	clock := &testClock{t: time.Unix(1_000_000, 0)}
 	g.now = clock.now
@@ -297,4 +305,42 @@ func TestSlowClientIsDropped(t *testing.T) {
 		t.Fatal("slow client kept")
 	}
 	g.enqueue(c, Error{Type: TypeError}) // must not panic on the closed queue
+}
+
+func TestCommandsRouteByPort(t *testing.T) {
+	ev := []domain.Event{{Seq: 1, Kind: domain.EvAccepted, Player: "asha", OrderID: 1}, {Seq: 2, Kind: domain.EvRested, Player: "asha", OrderID: 1}}
+	home, away := &fakeMarket{evs: ev}, &fakeMarket{port: "saltmere", evs: ev}
+	g := New([]Market{home, away}, fakeAccounts{}, fakeAuth{}, []domain.Asset{domain.Rice}, Config{},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c := newClient(g, "10.0.0.1")
+	g.handle(context.Background(), c, Inbound{Type: "hello", Player: "asha"})
+	msgs := drain(c)
+	if got := types(msgs); got != "[ws.Welcome ws.Balances ws.Balances ws.Book ws.Book]" {
+		t.Fatalf("hello got %s", got)
+	}
+	if w := msgs[0].(Welcome); w.Port != "kaveri" || len(w.Ports) != 2 || w.Ports[1] != "saltmere" {
+		t.Fatalf("welcome %+v", w)
+	}
+	if b := msgs[4].(Book); b.Port != "saltmere" {
+		t.Fatalf("book %+v", b)
+	}
+	g.handle(context.Background(), c, Inbound{Type: "place", ReqID: "1", Port: "saltmere", Good: "RICE"})
+	out := drain(c)
+	if away.calls != 1 || home.calls != 0 {
+		t.Fatalf("calls home %d away %d", home.calls, away.calls)
+	}
+	if got := types(out); got != "[ws.Ack ws.Book ws.Balances]" || out[1].(Book).Port != "saltmere" || out[2].(Balances).Port != "saltmere" {
+		t.Fatalf("got %s %+v", got, out)
+	}
+	g.handle(context.Background(), c, Inbound{Type: "place", ReqID: "2", Good: "RICE"})
+	if drain(c); home.calls != 1 {
+		t.Fatal("portless command did not go home")
+	}
+	g.handle(context.Background(), c, Inbound{Type: "place", ReqID: "3", Port: "atlantis", Good: "RICE"})
+	if e := lastError(t, c); e.Code != CodeUnknownPort {
+		t.Fatalf("got %+v", e)
+	}
+	if m := g.Market("saltmere"); m.Port() != "saltmere" {
+		t.Fatal("publishing market port")
+	}
 }
