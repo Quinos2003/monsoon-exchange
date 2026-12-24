@@ -1,0 +1,40 @@
+# Fly.io config for the game server, Mumbai. Deploy with `fly deploy` after
+# `fly launch --no-deploy` and setting secrets (see README, Deploy).
+app = "monsoon-exchange"
+primary_region = "bom"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  MONSOON_ADDR = "0.0.0.0:8080"
+  MONSOON_FAUCET = "1"
+  MONSOON_MAX_PLAYERS = "1000"
+  # Set to the Cloudflare Pages host(s) serving the client.
+  MONSOON_ORIGINS = "monsoon-exchange.pages.dev"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # One machine, always on: each port's exchange holds an exclusive lease,
+  # so a second machine could not open the ports, and the world ticks in
+  # real time.
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    soft_limit = 400
+    hard_limit = 500
+
+[[http_service.checks]]
+  grace_period = "20s"
+  interval = "15s"
+  method = "GET"
+  path = "/healthz"
+  timeout = "3s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
