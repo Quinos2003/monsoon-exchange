@@ -22,6 +22,11 @@ import (
 //	{"type":"steer","reqId":"6","x":60000,"y":100000}
 //	{"type":"attack","reqId":"7","caravan":"c12"}
 //	{"type":"dock","reqId":"8"}
+//	{"type":"guild-create","reqId":"9","guild":"tidecallers"}
+//	{"type":"guild-join","reqId":"10","guild":"tidecallers"}
+//	{"type":"guild-leave","reqId":"11"}
+//	{"type":"claim","reqId":"12","port":"kaveri","stake":50000}
+//	{"type":"tax","reqId":"13","port":"kaveri","bps":300}
 type Inbound struct {
 	Type      string `json:"type"`
 	ReqID     string `json:"reqId,omitempty"`
@@ -46,6 +51,10 @@ type Inbound struct {
 	Y int64 `json:"y,omitempty"`
 	// attack
 	Caravan string `json:"caravan,omitempty"`
+	// guilds
+	Guild string `json:"guild,omitempty"`
+	Stake int64  `json:"stake,omitempty"`
+	Bps   int64  `json:"bps,omitempty"`
 }
 
 // Outbound message types.
@@ -166,6 +175,17 @@ const (
 	CodeUnknownCaravan     = "unknown-caravan"
 	CodeOwnCaravan         = "own-caravan"
 	CodeNotAtPort          = "not-at-port"
+	CodeRouteClosed        = "route-closed"
+	CodeBadGuild           = "bad-guild"
+	CodeGuildTaken         = "guild-taken"
+	CodeNoGuild            = "no-guild"
+	CodeInGuild            = "in-guild"
+	CodeGuildFull          = "guild-full"
+	CodeStakeTooLow        = "stake-too-low"
+	CodeAlreadyHeld        = "already-held"
+	CodeNotHolder          = "not-holder"
+	CodeBadTax             = "bad-tax"
+	CodeContested          = "contested"
 	CodeHalted             = "halted"
 	CodeInvalidPlayer      = "invalid-player"
 	CodeNameTaken          = "name-taken"
@@ -191,6 +211,17 @@ var codeMessages = map[string]string{
 	CodeUnknownCaravan:     "no such caravan on the road",
 	CodeOwnCaravan:         "that is your own caravan",
 	CodeNotAtPort:          "dock at a port",
+	CodeRouteClosed:        "the monsoon has closed that sea lane",
+	CodeBadGuild:           "guild names are 1-64 of a-z, 0-9, - or _",
+	CodeGuildTaken:         "that guild name is taken",
+	CodeNoGuild:            "join a guild first, or no such guild",
+	CodeInGuild:            "you are already in a guild",
+	CodeGuildFull:          "that guild is full",
+	CodeStakeTooLow:        "stake more to claim that port",
+	CodeAlreadyHeld:        "your guild already holds that port",
+	CodeNotHolder:          "your guild does not hold that port",
+	CodeBadTax:             "tax is 0 to 500 basis points",
+	CodeContested:          "someone else claimed it first; try again",
 	CodeHalted:             "market halted",
 	CodeInvalidPlayer:      "names are 1-64 of a-z, 0-9, - or _",
 	CodeNameTaken:          "that name is taken; log in with its secret",
@@ -232,6 +263,28 @@ func errorCode(err error) string {
 		return CodeOwnCaravan
 	case errors.Is(err, service.ErrNotAtPort):
 		return CodeNotAtPort
+	case errors.Is(err, service.ErrRouteClosed):
+		return CodeRouteClosed
+	case errors.Is(err, domain.ErrInvalidGuild):
+		return CodeBadGuild
+	case errors.Is(err, ports.ErrGuildExists):
+		return CodeGuildTaken
+	case errors.Is(err, ports.ErrUnknownGuild), errors.Is(err, ports.ErrNotInGuild):
+		return CodeNoGuild
+	case errors.Is(err, ports.ErrInGuild):
+		return CodeInGuild
+	case errors.Is(err, ports.ErrGuildFull):
+		return CodeGuildFull
+	case errors.Is(err, service.ErrStakeTooLow):
+		return CodeStakeTooLow
+	case errors.Is(err, service.ErrAlreadyHeld):
+		return CodeAlreadyHeld
+	case errors.Is(err, service.ErrNotHolder):
+		return CodeNotHolder
+	case errors.Is(err, domain.ErrInvalidTax):
+		return CodeBadTax
+	case errors.Is(err, ports.ErrControlMoved):
+		return CodeContested
 	case errors.Is(err, domain.ErrInvalidAccount), errors.Is(err, service.ErrWeakSecret):
 		return CodeInvalidPlayer
 	case errors.Is(err, ports.ErrPlayerExists):
@@ -415,4 +468,36 @@ type Docked struct {
 	ReqID string           `json:"reqId"`
 	Port  string           `json:"port"`
 	Cargo map[string]int64 `json:"cargo"`
+}
+
+// Guild and realm message types.
+const (
+	TypeGuild = "guild"
+	TypeRealm = "realm"
+)
+
+// GuildMsg tells a player their guild and its members ("" if none).
+type GuildMsg struct {
+	Type    string   `json:"type"`
+	ReqID   string   `json:"reqId,omitempty"`
+	Guild   string   `json:"guild"`
+	Members []string `json:"members"`
+}
+
+// PortControl is one held port.
+type PortControl struct {
+	Port   string `json:"port"`
+	Guild  string `json:"guild"`
+	Stake  int64  `json:"stake"`
+	TaxBps int64  `json:"taxBps"`
+}
+
+// Realm is the state of the coast: the season and who holds which port.
+// It is sent after welcome and to everyone whenever it changes.
+type Realm struct {
+	Type       string        `json:"type"`
+	Season     string        `json:"season"`
+	SeasonEnds int64         `json:"seasonEnds"` // tick
+	SeaOpen    bool          `json:"seaOpen"`
+	Controls   []PortControl `json:"controls"`
 }
