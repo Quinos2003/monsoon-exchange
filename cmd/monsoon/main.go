@@ -127,6 +127,7 @@ type app struct {
 	handler   http.Handler
 	gateway   *ws.Gateway
 	world     *service.World
+	guilds    *service.Guilds
 	exchanges map[string]*service.Exchange
 	ledger    *service.Ledger
 	bots      []bots.Bot
@@ -139,6 +140,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	var playerStore ports.PlayerStore = &memory.PlayerStore{}
 	var trips ports.TripStore = &memory.TripStore{}
 	var bands ports.BandStore = &memory.BandStore{}
+	var guildStore ports.GuildStore = &memory.GuildStore{}
 	closeFn := func() {}
 	if cfg.databaseURL != "" {
 		pool, err := pgxpool.New(ctx, cfg.databaseURL)
@@ -151,6 +153,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 		}
 		store, epochs, closeFn = postgres.NewLedgerStore(pool), postgres.NewEpochStore(pool), pool.Close
 		playerStore, trips, bands = postgres.NewPlayerStore(pool), postgres.NewTripStore(pool), postgres.NewBandStore(pool)
+		guildStore = postgres.NewGuildStore(pool)
 	}
 	ledger := service.NewLedger(store)
 	goods := domain.Goods()
@@ -208,6 +211,15 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 		return nil, fmt.Errorf("world: %w", err)
 	}
 	gw.AttachWorld(world)
+	guilds, err := service.NewGuilds(ctx, guildStore, ledger, coast)
+	if err != nil {
+		closeFn()
+		return nil, fmt.Errorf("guilds: %w", err)
+	}
+	for _, x := range exchanges {
+		x.SetTaxPolicy(guilds)
+	}
+	gw.AttachGuilds(guilds, world.Now)
 	botList, err := newBots(ctx, gw, coast, ledger, playerStore, goods)
 	if err != nil {
 		closeFn()
@@ -227,7 +239,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 		}
 		fmt.Fprintln(w, "ok")
 	})
-	return &app{handler: mux, gateway: gw, world: world, exchanges: exchanges, ledger: ledger, bots: botList, close: closeFn}, nil
+	return &app{handler: mux, gateway: gw, world: world, guilds: guilds, exchanges: exchanges, ledger: ledger, bots: botList, close: closeFn}, nil
 }
 
 // newBots reserves the bot names in the player store (before the server
@@ -262,6 +274,10 @@ func newBots(ctx context.Context, gw *ws.Gateway, world domain.World, ledger *se
 			}
 			mm := bots.NewMarketMaker(market, name, g, bots.PortFair(port, g), seed)
 			mm.Levels, mm.Every = 2, botRequote
+			mm.Factor = func() int64 {
+				season, _ := domain.SeasonAt(ticker.TickAt(time.Now()))
+				return season.PricePct(g)
+			}
 			out = append(out, mm)
 		}
 		name := "taker-" + port
@@ -276,6 +292,23 @@ func newBots(ctx context.Context, gw *ws.Gateway, world domain.World, ledger *se
 // botCount is how many bots newBots creates.
 func botCount(world domain.World, goods []domain.Asset) int {
 	return len(world.Ports) * (len(goods) + 1)
+}
+
+// seasonalWorld ticks the world and, when a season begins, pays out port
+// taxes and tells every client.
+type seasonalWorld struct {
+	world  *service.World
+	guilds *service.Guilds
+	gw     *ws.Gateway
+}
+
+func (s seasonalWorld) Tick(ctx context.Context, tick int64) (service.Frame, error) {
+	f, err := s.world.Tick(ctx, tick)
+	_, began, serr := s.guilds.SeasonTick(ctx, tick)
+	if began {
+		s.gw.PublishRealm()
+	}
+	return f, errors.Join(err, serr)
 }
 
 // framePublishEvery sends clients every 2nd world tick (10 Hz).
@@ -334,7 +367,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	wg.Go(func() { reconcileLoop(loops, a.ledger, reconcileEvery, log) })
-	wg.Go(func() { ticker.Run(loops, a.world, a.gateway, framePublishEvery, time.Now, log) })
+	wg.Go(func() { ticker.Run(loops, seasonalWorld{a.world, a.guilds, a.gateway}, a.gateway, framePublishEvery, time.Now, log) })
 	if cfg.bots {
 		wg.Go(func() { bots.Run(loops, botInterval, log, a.bots...) })
 	}
