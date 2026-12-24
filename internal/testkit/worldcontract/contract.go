@@ -29,7 +29,7 @@ func resume(t *testing.T, newStores func(t *testing.T) (ports.LedgerStore, ports
 	if err != nil {
 		t.Fatal(err)
 	}
-	trip, err := first.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 4})
+	trip, err := first.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 4}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
