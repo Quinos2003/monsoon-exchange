@@ -66,7 +66,10 @@ type MarketMaker struct {
 	MinPrice int64
 	// Every > 1 requotes only every Every steps (or when nothing rests),
 	// to cut command volume.
-	Every   int
+	Every int
+	// Factor, if set, scales quotes by a percentage (the season's price
+	// shift) around the drifting fair price.
+	Factor  func() int64
 	steps   int
 	market  Market
 	rng     *rand.Rand
@@ -103,12 +106,16 @@ func (b *MarketMaker) Step(ctx context.Context) error {
 	b.resting = b.resting[:0]
 	drift := b.fair * (b.rng.Int64N(2*b.DriftBps+1) - b.DriftBps) / 10_000
 	b.fair = max(b.MinPrice, b.fair+drift)
-	step := max(1, b.fair*b.StepBps/10_000)
+	mid := b.fair
+	if b.Factor != nil {
+		mid = max(b.MinPrice, mid*b.Factor()/100)
+	}
+	step := max(1, mid*b.StepBps/10_000)
 	for i := int64(1); i <= int64(b.Levels); i++ {
 		for _, q := range []struct {
 			side  domain.Side
 			price int64
-		}{{domain.Buy, b.fair - i*step}, {domain.Sell, b.fair + i*step}} {
+		}{{domain.Buy, mid - i*step}, {domain.Sell, mid + i*step}} {
 			if q.price < 1 {
 				continue
 			}

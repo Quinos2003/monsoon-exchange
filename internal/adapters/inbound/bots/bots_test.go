@@ -154,3 +154,16 @@ func TestPortFair(t *testing.T) {
 		t.Fatal("unknown port should use the base price")
 	}
 }
+
+func TestMakerQuotesAroundTheSeasonFactor(t *testing.T) {
+	m := &fakeMarket{}
+	b := NewMarketMaker(m, "mm", domain.Rice, 1000, 1)
+	b.DriftBps, b.Levels = 0, 1
+	b.Factor = func() int64 { return 80 }
+	if err := b.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m.places[0].Price >= 800 || m.places[1].Price <= 800 || m.places[1].Price > 810 {
+		t.Fatalf("quotes %d / %d around 800", m.places[0].Price, m.places[1].Price)
+	}
+}
