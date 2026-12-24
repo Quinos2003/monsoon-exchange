@@ -138,6 +138,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	var epochs ports.EpochStore = &memory.EpochStore{}
 	var playerStore ports.PlayerStore = &memory.PlayerStore{}
 	var trips ports.TripStore = &memory.TripStore{}
+	var bands ports.BandStore = &memory.BandStore{}
 	closeFn := func() {}
 	if cfg.databaseURL != "" {
 		pool, err := pgxpool.New(ctx, cfg.databaseURL)
@@ -149,7 +150,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 			return nil, fmt.Errorf("migrate: %w", err)
 		}
 		store, epochs, closeFn = postgres.NewLedgerStore(pool), postgres.NewEpochStore(pool), pool.Close
-		playerStore, trips = postgres.NewPlayerStore(pool), postgres.NewTripStore(pool)
+		playerStore, trips, bands = postgres.NewPlayerStore(pool), postgres.NewTripStore(pool), postgres.NewBandStore(pool)
 	}
 	ledger := service.NewLedger(store)
 	goods := domain.Goods()
@@ -199,6 +200,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	// arrived while the server was down unload on the first tick.
 	world, err := service.NewWorld(coast, ledger, trips)
 	if err == nil {
+		world.EnableRaids(bands)
 		err = world.Restore(ctx, ticker.TickAt(time.Now()))
 	}
 	if err != nil {
