@@ -59,6 +59,7 @@ type Exchange struct {
 	ledger ports.Ledger
 	log    ports.EventLog
 	lease  ports.EpochLease
+	tax    ports.TaxPolicy // nil: untaxed
 
 	mu       sync.Mutex
 	books    map[domain.Asset]*domain.Book
@@ -314,7 +315,11 @@ func (x *Exchange) settleTrade(ctx context.Context, good domain.Asset, e domain.
 	if err := x.consume(good, sellID, e.Qty); err != nil {
 		return err
 	}
-	fill, err := domain.Fill{Port: x.port, Buyer: buyer, Seller: seller, Good: good, Qty: e.Qty, Coin: coin,
+	var tax int64
+	if x.tax != nil {
+		tax = domain.TaxOn(coin, x.tax.TaxBps(x.port))
+	}
+	fill, err := domain.Fill{Port: x.port, Buyer: buyer, Seller: seller, Good: good, Qty: e.Qty, Coin: coin, Tax: tax,
 		BuyerFromHold: true, SellerFromHold: true}.Entry(fmt.Sprintf("fill:%s:%d", good, e.Seq))
 	if err != nil {
 		return err
@@ -481,3 +486,7 @@ func (x *Exchange) Remaining(good domain.Asset, id uint64) int64 {
 	}
 	return 0
 }
+
+// SetTaxPolicy makes later fills pay the port's tax, out of the seller's
+// proceeds, to the port's tax sink. Call before serving.
+func (x *Exchange) SetTaxPolicy(p ports.TaxPolicy) { x.tax = p }
