@@ -63,7 +63,7 @@ func bal(l *mapLedger, id domain.AccountID, a domain.Asset) int64 {
 func TestCaravanCarriesCargoAcrossZones(t *testing.T) {
 	ctx := context.Background()
 	w, l, s := newTestWorld(t)
-	trip, err := w.Dispatch(ctx, 1000, "asha", "kaveri", "tamarind", map[domain.Asset]int64{domain.Rice: 20})
+	trip, err := w.Dispatch(ctx, 1000, "asha", "kaveri", "ambergate", map[domain.Asset]int64{domain.Rice: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestCaravanCarriesCargoAcrossZones(t *testing.T) {
 	if len(zones) < 3 {
 		t.Fatalf("caravan visited %d zones; route should cross several", len(zones))
 	}
-	if bal(l, cargo, domain.Rice) != 0 || bal(l, domain.PlayerAccount("tamarind", "asha"), domain.Rice) != 20 {
+	if bal(l, cargo, domain.Rice) != 0 || bal(l, domain.PlayerAccount("ambergate", "asha"), domain.Rice) != 20 {
 		t.Fatal("unload not posted")
 	}
 	if s.recs[trip.Caravan].Status != ports.TripArrived {
@@ -119,7 +119,7 @@ func TestDispatchRejects(t *testing.T) {
 	if _, err := w.Dispatch(ctx, 0, "asha", "kaveri", "atlantis", rice); !errors.Is(err, ErrUnknownPort) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := w.Dispatch(ctx, 0, "asha", "saltmere", "lotusgate", rice); !errors.Is(err, domain.ErrNoRoute) {
+	if _, err := w.Dispatch(ctx, 0, "asha", "saltmere", "tamraghat", rice); !errors.Is(err, domain.ErrNoRoute) {
 		t.Fatalf("got %v", err)
 	}
 	if _, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 0}); !errors.Is(err, domain.ErrInvalidTrip) {
@@ -178,10 +178,10 @@ func TestRestoreResumesTrips(t *testing.T) {
 	ctx := context.Background()
 	w, l, s := newTestWorld(t)
 	rice := map[domain.Asset]int64{domain.Rice: 5}
-	mid, _ := w.Dispatch(ctx, 0, "asha", "kaveri", "tamarind", rice)
+	mid, _ := w.Dispatch(ctx, 0, "asha", "kaveri", "ambergate", rice)
 	done, _ := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", rice)
 	// A crash between storing a trip and loading it.
-	route, _ := domain.Coast().RouteBetween("kaveri", "cinnabar")
+	route, _ := domain.Coast().RouteBetween("kaveri", "indrasar")
 	id, _ := s.Create(ctx, domain.Trip{Owner: "asha", Route: route, Depart: 0, Speed: RoadSpeed, Cargo: rice})
 
 	restart, err := NewWorld(domain.Coast(), l, s)
@@ -190,7 +190,7 @@ func TestRestoreResumesTrips(t *testing.T) {
 	}
 	now := done.ArrivalTick() + 1
 	if mid.ArrivalTick() <= now {
-		t.Fatal("test needs kaveri-tamarind to outlast kaveri-saltmere")
+		t.Fatal("test needs kaveri-ambergate to outlast kaveri-saltmere")
 	}
 	if err := restart.Restore(ctx, now); err != nil {
 		t.Fatal(err)
@@ -218,7 +218,7 @@ func TestWorldTickIsDeterministic(t *testing.T) {
 		var frames []Frame
 		for tick := int64(0); tick < 4000; tick++ {
 			if tick%500 == 0 {
-				for _, p := range []struct{ who, from, to string }{{"asha", "kaveri", "tamarind"}, {"ravi", "kaveri", "cinnabar"}} {
+				for _, p := range []struct{ who, from, to string }{{"asha", "kaveri", "ambergate"}, {"ravi", "kaveri", "indrasar"}} {
 					if _, err := w.Dispatch(ctx, tick, p.who, p.from, p.to, map[domain.Asset]int64{domain.Rice: 1}); err != nil {
 						t.Fatal(err)
 					}
