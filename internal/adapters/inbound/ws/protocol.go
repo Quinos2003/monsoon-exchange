@@ -18,6 +18,10 @@ import (
 //	{"type":"cancel","reqId":"3","good":"RICE","orderId":7}
 //	{"type":"dispatch","reqId":"4","from":"kaveri","to":"saltmere","cargo":{"RICE":20}}
 //	{"type":"watch","x":30000,"y":90000}
+//	{"type":"raise","reqId":"5","port":"kaveri"}
+//	{"type":"steer","reqId":"6","x":60000,"y":100000}
+//	{"type":"attack","reqId":"7","caravan":"c12"}
+//	{"type":"dock","reqId":"8"}
 type Inbound struct {
 	Type      string `json:"type"`
 	ReqID     string `json:"reqId,omitempty"`
@@ -37,9 +41,11 @@ type Inbound struct {
 	To      string           `json:"to,omitempty"`
 	Cargo   map[string]int64 `json:"cargo,omitempty"`
 	Escorts int64            `json:"escorts,omitempty"`
-	// watch: the map point the client is looking at
+	// watch and steer: a map point
 	X int64 `json:"x,omitempty"`
 	Y int64 `json:"y,omitempty"`
+	// attack
+	Caravan string `json:"caravan,omitempty"`
 }
 
 // Outbound message types.
@@ -153,6 +159,13 @@ const (
 	CodeUnknownPort        = "unknown-port"
 	CodeNoRoute            = "no-route"
 	CodeBadCargo           = "bad-cargo"
+	CodeNoBand             = "no-band"
+	CodeBandExists         = "band-exists"
+	CodeNotReady           = "not-ready"
+	CodeOutOfRange         = "out-of-range"
+	CodeUnknownCaravan     = "unknown-caravan"
+	CodeOwnCaravan         = "own-caravan"
+	CodeNotAtPort          = "not-at-port"
 	CodeHalted             = "halted"
 	CodeInvalidPlayer      = "invalid-player"
 	CodeNameTaken          = "name-taken"
@@ -170,7 +183,14 @@ var codeMessages = map[string]string{
 	CodeUnknownGood:        "no market for that good",
 	CodeUnknownPort:        "no such port",
 	CodeNoRoute:            "no route between those ports",
-	CodeBadCargo:           "cargo must be known goods in positive whole units",
+	CodeBadCargo:           "cargo must be known goods in positive whole units, escorts 0-5",
+	CodeNoBand:             "raise a band first",
+	CodeBandExists:         "you already have a band",
+	CodeNotReady:           "your band is regrouping",
+	CodeOutOfRange:         "that caravan is out of reach",
+	CodeUnknownCaravan:     "no such caravan on the road",
+	CodeOwnCaravan:         "that is your own caravan",
+	CodeNotAtPort:          "dock at a port",
 	CodeHalted:             "market halted",
 	CodeInvalidPlayer:      "names are 1-64 of a-z, 0-9, - or _",
 	CodeNameTaken:          "that name is taken; log in with its secret",
@@ -196,6 +216,22 @@ func errorCode(err error) string {
 		return CodeNoRoute
 	case errors.Is(err, domain.ErrInvalidTrip):
 		return CodeBadCargo
+	case errors.Is(err, domain.ErrInvalidBand):
+		return CodeBadRequest
+	case errors.Is(err, service.ErrNoBand):
+		return CodeNoBand
+	case errors.Is(err, service.ErrBandExists):
+		return CodeBandExists
+	case errors.Is(err, service.ErrNotReady):
+		return CodeNotReady
+	case errors.Is(err, service.ErrOutOfRange):
+		return CodeOutOfRange
+	case errors.Is(err, service.ErrUnknownCaravan):
+		return CodeUnknownCaravan
+	case errors.Is(err, service.ErrOwnCaravan):
+		return CodeOwnCaravan
+	case errors.Is(err, service.ErrNotAtPort):
+		return CodeNotAtPort
 	case errors.Is(err, domain.ErrInvalidAccount), errors.Is(err, service.ErrWeakSecret):
 		return CodeInvalidPlayer
 	case errors.Is(err, ports.ErrPlayerExists):
@@ -313,6 +349,7 @@ type Caravans struct {
 	Tick     int64     `json:"tick"`
 	Zones    []string  `json:"zones"`
 	Caravans []Caravan `json:"caravans"`
+	Bands    []BandMsg `json:"bands"`
 }
 
 // Dispatched answers a dispatch: the caravan is loaded and on its way.
@@ -332,4 +369,50 @@ type Arrival struct {
 	Caravan string           `json:"caravan"`
 	To      string           `json:"to"`
 	Cargo   map[string]int64 `json:"cargo"`
+}
+
+// Raid message types.
+const (
+	TypeBand   = "band"
+	TypeRaid   = "raid"
+	TypeRaided = "raided"
+	TypeDocked = "docked"
+)
+
+// BandMsg is a raider band on the map, or the client's own band after a
+// raise or steer.
+type BandMsg struct {
+	Type    string     `json:"type,omitempty"`
+	Owner   string     `json:"owner"`
+	Pos     WorldPoint `json:"pos"`
+	Target  WorldPoint `json:"target"`
+	ReadyAt int64      `json:"readyAt,omitempty"`
+}
+
+// Raid answers an attack.
+type Raid struct {
+	Type    string           `json:"type"`
+	ReqID   string           `json:"reqId"`
+	Caravan string           `json:"caravan"`
+	Hit     bool             `json:"hit"`
+	Roll    int64            `json:"roll"`
+	Loot    map[string]int64 `json:"loot"`
+	ReadyAt int64            `json:"readyAt"`
+}
+
+// Raided tells a caravan's owner it lost cargo.
+type Raided struct {
+	Type    string           `json:"type"`
+	Caravan string           `json:"caravan"`
+	By      string           `json:"by"`
+	Loot    map[string]int64 `json:"loot"`
+}
+
+// Docked answers a dock: the band's cargo is now in the player's account
+// at Port.
+type Docked struct {
+	Type  string           `json:"type"`
+	ReqID string           `json:"reqId"`
+	Port  string           `json:"port"`
+	Cargo map[string]int64 `json:"cargo"`
 }
