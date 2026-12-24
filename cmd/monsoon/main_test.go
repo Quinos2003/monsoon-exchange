@@ -586,3 +586,47 @@ func TestCaravanHaulsRiceToSaltmere(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestRaidOverWebSocket: ravi's band catches asha's caravan leaving
+// kaveri. Hit or miss is the server's roll; either way the books balance,
+// and on a hit asha is told and ravi docks the loot at kaveri.
+func TestRaidOverWebSocket(t *testing.T) {
+	srv, a := newServer(t, withFaucet)
+	asha, ravi := dial(t, srv), dial(t, srv)
+	asha.register("asha")
+	ravi.register("ravi")
+	asha.send(ws.Inbound{Type: "dispatch", ReqID: "d", From: Port, To: "saltmere", Cargo: map[string]int64{"RICE": 20}, Escorts: 1})
+	caravan := asha.next(ws.TypeDispatched)["caravan"].(string)
+	ravi.send(ws.Inbound{Type: "attack", ReqID: "a0", Caravan: caravan})
+	if e := ravi.next(ws.TypeError); e["code"] != ws.CodeNoBand {
+		t.Fatalf("attack without band %v", e)
+	}
+	ravi.send(ws.Inbound{Type: "raise", ReqID: "r", Port: Port})
+	if b := ravi.next(ws.TypeBand); b["owner"] != "ravi" {
+		t.Fatalf("band %v", b)
+	}
+	ravi.send(ws.Inbound{Type: "attack", ReqID: "a1", Caravan: caravan})
+	r := ravi.next(ws.TypeRaid)
+	loot := int64(0)
+	if r["hit"] == true {
+		loot = int64(r["loot"].(map[string]any)["RICE"].(float64))
+		if raided := asha.next(ws.TypeRaided); raided["by"] != "ravi" || raided["caravan"] != caravan {
+			t.Fatalf("raided %v", raided)
+		}
+	}
+	ravi.send(ws.Inbound{Type: "dock", ReqID: "k"})
+	if d := ravi.next(ws.TypeDocked); d["port"] != Port {
+		t.Fatalf("docked %v", d)
+	}
+	ctx := context.Background()
+	got, _ := a.ledger.Balance(ctx, domain.PlayerAccount(Port, "ravi"), domain.Rice)
+	if got != startingGoods+loot {
+		t.Fatalf("ravi has %d rice after looting %d", got, loot)
+	}
+	if fee, _ := a.ledger.Balance(ctx, domain.EscortSink, domain.Coin); fee != domain.EscortFee {
+		t.Fatalf("escort fee %d", fee)
+	}
+	if err := a.ledger.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
