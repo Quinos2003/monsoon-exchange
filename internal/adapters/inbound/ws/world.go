@@ -12,7 +12,7 @@ import (
 type WorldService interface {
 	Map() domain.World
 	Now() int64
-	Dispatch(ctx context.Context, tick int64, owner, from, to string, cargo map[domain.Asset]int64) (domain.Trip, error)
+	Dispatch(ctx context.Context, tick int64, owner, from, to string, cargo map[domain.Asset]int64, escorts int64) (domain.Trip, error)
 }
 
 // AttachWorld enables caravans: the map is sent after welcome, clients may
@@ -76,7 +76,7 @@ func (g *Gateway) dispatch(ctx context.Context, c *client, in Inbound) {
 	// pubMu orders this cargo move's balances with market publishes.
 	g.pubMu.Lock()
 	defer g.pubMu.Unlock()
-	trip, err := g.world.Dispatch(ctx, g.world.Now(), c.player, in.From, in.To, cargo)
+	trip, err := g.world.Dispatch(ctx, g.world.Now(), c.player, in.From, in.To, cargo, in.Escorts)
 	if err != nil {
 		g.fail(c, in.ReqID, errorCode(err), err)
 		return

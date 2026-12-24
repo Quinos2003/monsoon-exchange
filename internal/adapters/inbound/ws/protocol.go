@@ -33,9 +33,10 @@ type Inbound struct {
 	Budget    int64  `json:"budget,omitempty"`
 	OrderID   uint64 `json:"orderId,omitempty"`
 	// dispatch
-	From  string           `json:"from,omitempty"`
-	To    string           `json:"to,omitempty"`
-	Cargo map[string]int64 `json:"cargo,omitempty"`
+	From    string           `json:"from,omitempty"`
+	To      string           `json:"to,omitempty"`
+	Cargo   map[string]int64 `json:"cargo,omitempty"`
+	Escorts int64            `json:"escorts,omitempty"`
 	// watch: the map point the client is looking at
 	X int64 `json:"x,omitempty"`
 	Y int64 `json:"y,omitempty"`
