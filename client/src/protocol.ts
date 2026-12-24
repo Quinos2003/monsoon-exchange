@@ -50,8 +50,17 @@ export interface BandMsg {
   readyAt?: number;
 }
 
+export interface PortControl {
+  port: string;
+  guild: string;
+  stake: number;
+  taxBps: number;
+}
+
 export type Outbound =
   | WorldMsg
+  | { type: "guild"; reqId?: string; guild: string; members: string[] }
+  | { type: "realm"; season: string; seasonEnds: number; seaOpen: boolean; controls: PortControl[] }
   | { type: "caravans"; tick: number; zones: string[]; caravans: CaravanMsg[]; bands: BandMsg[] }
   | ({ type: "band" } & BandMsg)
   | { type: "raid"; reqId: string; caravan: string; hit: boolean; roll: number; loot: Record<string, number>; readyAt: number }
@@ -117,7 +126,11 @@ export type Inbound =
   | { type: "raise"; reqId: string; port: string }
   | { type: "steer"; reqId: string; x: number; y: number }
   | { type: "attack"; reqId: string; caravan: string }
-  | { type: "dock"; reqId: string };
+  | { type: "dock"; reqId: string }
+  | { type: "guild-create" | "guild-join"; reqId: string; guild: string }
+  | { type: "guild-leave"; reqId: string }
+  | { type: "claim"; reqId: string; port: string; stake: number }
+  | { type: "tax"; reqId: string; port: string; bps: number };
 
 /** A thin socket wrapper that reconnects are left to the caller for. */
 export class Connection {

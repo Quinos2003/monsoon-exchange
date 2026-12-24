@@ -2,7 +2,7 @@ import "./style.css";
 import { BookView } from "./bookview";
 import { MapView } from "./mapview";
 import { formatCoins, parseCoins, parseQty } from "./money";
-import { Connection, type CaravanMsg, type Level, type Outbound } from "./protocol";
+import { Connection, type CaravanMsg, type Level, type Outbound, type PortControl } from "./protocol";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -31,6 +31,9 @@ const state = {
   reqSeq: 0,
   caravans: [] as CaravanMsg[],
   hasBand: false,
+  guild: "",
+  controls: [] as PortControl[],
+  tick: 0,
 };
 
 let conn: Connection | null = null;
@@ -67,6 +70,7 @@ function renderPorts(): void {
         renderBook();
         renderBalances();
         renderDispatch();
+        renderRealm();
       };
       return li;
     }),
@@ -151,7 +155,18 @@ function onMessage(m: Outbound): void {
       void map?.setWorld(m);
       renderDispatch();
       break;
+    case "guild":
+      state.guild = m.guild;
+      $("guild-name").textContent = m.guild ? `${m.guild}: ${m.members.join(", ")}` : "no guild";
+      renderRealm();
+      break;
+    case "realm":
+      state.controls = m.controls;
+      $("season").textContent = `${m.season}${m.seaOpen ? "" : ", sea lanes closed"}`;
+      renderRealm();
+      break;
     case "caravans":
+      state.tick = m.tick;
       state.caravans = m.caravans;
       state.hasBand ||= m.bands.some((b) => b.owner === state.player);
       void map?.render(m.caravans, m.bands, state.player);
@@ -228,6 +243,7 @@ function onMessage(m: Outbound): void {
       }
       else if (m.reqId?.startsWith("d")) $("dispatch-msg").textContent = `${m.code}: ${m.message}`;
       else if (m.reqId?.startsWith("r")) $("raid-msg").textContent = `${m.code}: ${m.message}`;
+      else if (m.reqId?.startsWith("g")) $("guild-msg").textContent = `${m.code}: ${m.message}`;
       else $("order-msg").textContent = `${m.code}: ${m.message}`;
       break;
   }
@@ -329,3 +345,37 @@ function onMapClick(x: number, y: number): void {
 
 $("raise-band").addEventListener("click", () => conn?.send({ type: "raise", reqId: raidReq(), port: state.port }));
 $("dock-band").addEventListener("click", () => conn?.send({ type: "dock", reqId: raidReq() }));
+
+const guildReq = () => `g${++state.reqSeq}`;
+
+function renderRealm(): void {
+  $("controls").innerHTML = state.ports
+    .map((p) => {
+      const c = state.controls.find((x) => x.port === p);
+      const who = c ? `${c.guild}, tax ${(c.taxBps / 100).toFixed(2)}%, stake ${formatCoins(c.stake)}` : "free";
+      return `<tr><td>${p}</td><td>${who}</td></tr>`;
+    })
+    .join("");
+  const held = state.controls.find((x) => x.port === state.port);
+  $("claim-title").textContent = `Claim ${state.port}`;
+  $<HTMLInputElement>("claim-stake").placeholder = held ? formatCoins(held.stake + Math.floor(held.stake / 2)) : "500.00";
+  $("tax-row").hidden = !(held && state.guild !== "" && held.guild === state.guild);
+}
+
+const guildName = () => $<HTMLInputElement>("guild-input").value.trim();
+$("guild-create").addEventListener("click", () => conn?.send({ type: "guild-create", reqId: guildReq(), guild: guildName() }));
+$("guild-join").addEventListener("click", () => conn?.send({ type: "guild-join", reqId: guildReq(), guild: guildName() }));
+$("guild-leave").addEventListener("click", () => conn?.send({ type: "guild-leave", reqId: guildReq() }));
+$("claim-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const stake = parseCoins($<HTMLInputElement>("claim-stake").value);
+  if (stake === null || stake === 0) return void ($("guild-msg").textContent = "stake like 500.00");
+  conn?.send({ type: "claim", reqId: guildReq(), port: state.port, stake });
+});
+$("tax-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const pct = $<HTMLInputElement>("tax-pct").value.trim();
+  if (!/^\d(\.\d{1,2})?$/.test(pct)) return void ($("guild-msg").textContent = "tax like 2.50 (max 5.00)");
+  const [whole = "0", frac = ""] = pct.split(".");
+  conn?.send({ type: "tax", reqId: guildReq(), port: state.port, bps: Number(whole) * 100 + Number(frac.padEnd(2, "0")) });
+});

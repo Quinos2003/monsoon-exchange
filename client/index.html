@@ -19,6 +19,7 @@
     <div id="app" hidden>
       <aside class="panel">
         <h2 id="who"></h2>
+        <p id="season"></p>
         <h3>Port</h3>
         <ul id="ports"></ul>
         <h3>Goods</h3>
@@ -68,6 +69,26 @@
           <button>Dispatch</button>
         </form>
         <p id="dispatch-msg"></p>
+        <h3>Guild</h3>
+        <p id="guild-name">no guild</p>
+        <input id="guild-input" placeholder="guild name" autocomplete="off" />
+        <div class="row">
+          <button id="guild-create" type="button">Found</button>
+          <button id="guild-join" type="button">Join</button>
+          <button id="guild-leave" type="button">Leave</button>
+        </div>
+        <table id="controls"></table>
+        <form id="claim-form">
+          <label><span id="claim-title">Claim</span> (stake, coins) <input id="claim-stake" inputmode="decimal" /></label>
+          <button>Claim port</button>
+        </form>
+        <form id="tax-form">
+          <div id="tax-row" hidden>
+            <label>Tax here (%) <input id="tax-pct" inputmode="decimal" placeholder="2.50" /></label>
+            <button>Set tax</button>
+          </div>
+        </form>
+        <p id="guild-msg"></p>
         <h3>Raiders</h3>
         <div class="row">
           <button id="raise-band" type="button">Raise band here</button>
