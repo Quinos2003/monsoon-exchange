@@ -1,11 +1,13 @@
 package domain
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 )
 
 // ErrInvalidBand marks a raider band that fails validation.
@@ -30,6 +32,16 @@ const (
 	MaxEscorts = 5
 )
 
+// Id prefixes keep band and caravan cargo accounts apart: a band id can
+// never equal a caravan id, so loot cannot land in a caravan's account.
+const (
+	BandIDPrefix    = "b"
+	CaravanIDPrefix = "c"
+)
+
+// MinRaidSeedLen is the shortest seed RaidRoll should be given, in bytes.
+const MinRaidSeedLen = 16
+
 // CaravanDefense is a caravan's defence rating with escorts hired.
 func CaravanDefense(escorts int64) int64 { return 1 + 2*escorts }
 
@@ -47,8 +59,8 @@ type Band struct {
 // Validate checks the band's identity and position.
 func (b Band) Validate() error {
 	switch {
-	case !ValidName(b.ID):
-		return fmt.Errorf("%w: id", ErrInvalidBand)
+	case !ValidName(b.ID) || !strings.HasPrefix(b.ID, BandIDPrefix):
+		return fmt.Errorf("%w: id must be a name starting with %q", ErrInvalidBand, BandIDPrefix)
 	case !ValidName(b.Owner) || b.Owner == ReservedPlayer:
 		return fmt.Errorf("%w: owner", ErrInvalidBand)
 	case !b.Pos.inRange() || !b.Target.inRange():
@@ -68,12 +80,17 @@ func (b Band) Step() Band {
 	return b
 }
 
-// RaidRoll is the attack's die roll in [0, 100). It is a hash of who
-// attacked what and when, so every server and every replay agrees, and a
-// client cannot choose its luck beyond choosing the tick.
-func RaidRoll(band, caravan string, tick int64) int64 {
-	sum := sha256.Sum256([]byte(strconv.Itoa(len(band)) + ":" + band + ":" + caravan + ":" + strconv.FormatInt(tick, 10)))
-	return int64(binary.BigEndian.Uint64(sum[:8]) % 100)
+// RaidRoll is the attack's die roll in [0, 100): an HMAC-SHA256, keyed by
+// seed, of who attacked what and when. Attack timing is the player's
+// choice, so an unkeyed roll would let an attacker compute every tick's
+// roll in range and attack only on a winning one. seed must be secret,
+// held by the server and never sent to clients, at least MinRaidSeedLen
+// random bytes, and stable for the epoch (stored with it) so a replay
+// recomputes the same rolls.
+func RaidRoll(seed []byte, band, caravan string, tick int64) int64 {
+	mac := hmac.New(sha256.New, seed)
+	mac.Write([]byte(strconv.Itoa(len(band)) + ":" + band + ":" + caravan + ":" + strconv.FormatInt(tick, 10)))
+	return int64(binary.BigEndian.Uint64(mac.Sum(nil)[:8]) % 100)
 }
 
 // RaidHits reports whether an attack with this roll lands: the chance is

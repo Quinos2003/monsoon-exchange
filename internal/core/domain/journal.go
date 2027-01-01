@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 // Posting moves Amount of Asset into (positive) or out of (negative) Account.
@@ -293,7 +294,9 @@ func (e JournalEntry) checkCargo(ps []parsed) error {
 
 // checkLoot requires that a raid moves goods from exactly one caravan's
 // cargo into exactly one other player's cargo (the raiding band's). Loot
-// never touches port accounts, coin or the raider's own caravans.
+// never touches port accounts, coin or the raider's own caravans: the
+// source id must be a caravan's and the destination a band's (see
+// CaravanIDPrefix and BandIDPrefix).
 func (e JournalEntry) checkLoot(ps []parsed) error {
 	fail := func(why string) error { return fmt.Errorf("%w: loot %s", ErrInvalidEntry, why) }
 	var src, dst *parsed
@@ -316,6 +319,9 @@ func (e JournalEntry) checkLoot(ps []parsed) error {
 	}
 	if src.acct.Owner == dst.acct.Owner {
 		return fail("is between two players")
+	}
+	if !strings.HasPrefix(src.acct.Caravan, CaravanIDPrefix) || !strings.HasPrefix(dst.acct.Caravan, BandIDPrefix) {
+		return fail("moves from a caravan to a band")
 	}
 	return nil
 }
