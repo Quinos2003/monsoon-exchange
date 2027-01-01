@@ -3,10 +3,12 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
@@ -31,9 +33,11 @@ type pointRow struct {
 
 func caravanID(id int64) string { return "c" + strconv.FormatInt(id, 10) }
 
+// rowID accepts only the exact spelling caravanID produces, so "c01" or
+// "c+1" cannot alias trip c1.
 func rowID(caravan string) (int64, bool) {
 	n, err := strconv.ParseInt(strings.TrimPrefix(caravan, "c"), 10, 64)
-	return n, err == nil && strings.HasPrefix(caravan, "c")
+	return n, err == nil && caravanID(n) == caravan
 }
 
 // Create implements ports.TripStore.
@@ -70,17 +74,29 @@ func (s *TripStore) SetStatus(ctx context.Context, caravan string, status ports.
 	if !ok {
 		return fmt.Errorf("%w: %s", ports.ErrUnknownTrip, caravan)
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE trips SET status = $2 WHERE id = $1`, id, string(status))
+	// Final statuses only accept themselves again (an idempotent retry).
+	tag, err := s.pool.Exec(ctx, `UPDATE trips SET status = $2
+		WHERE id = $1 AND (status IN ('loading', 'travelling') OR status = $2)`, id, string(status))
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("%w: %s", ports.ErrUnknownTrip, caravan)
+	if tag.RowsAffected() > 0 {
+		return nil
 	}
-	return nil
+	var cur string
+	switch err := s.pool.QueryRow(ctx, `SELECT status FROM trips WHERE id = $1`, id).Scan(&cur); {
+	case errors.Is(err, pgx.ErrNoRows):
+		return fmt.Errorf("%w: %s", ports.ErrUnknownTrip, caravan)
+	case err != nil:
+		return err
+	}
+	return fmt.Errorf("%w: %s is %s", ports.ErrTripFinal, caravan, cur)
 }
 
-// Active implements ports.TripStore.
+// Active implements ports.TripStore, in creation (id) order. A row whose
+// JSON does not decode is still returned, with its id and status and an
+// empty route and cargo, so one bad row cannot hide the rest: Restore's
+// validation rejects and reports it.
 func (s *TripStore) Active(ctx context.Context) ([]ports.TripRecord, error) {
 	rows, err := s.pool.Query(ctx, `SELECT id, owner, route_from, route_to, sea, path, depart, speed, cargo, status
 		FROM trips WHERE status IN ('loading', 'travelling') ORDER BY id`)
@@ -102,11 +118,8 @@ func (s *TripStore) Active(ctx context.Context) ([]ports.TripRecord, error) {
 		}
 		var path []pointRow
 		var cargo map[string]int64
-		if err := json.Unmarshal(pathJSON, &path); err != nil {
-			return nil, fmt.Errorf("trip %d path: %w", id, err)
-		}
-		if err := json.Unmarshal(cargoJSON, &cargo); err != nil {
-			return nil, fmt.Errorf("trip %d cargo: %w", id, err)
+		if json.Unmarshal(pathJSON, &path) != nil || json.Unmarshal(cargoJSON, &cargo) != nil {
+			path, cargo = nil, nil
 		}
 		t.Caravan = caravanID(id)
 		for _, p := range path {

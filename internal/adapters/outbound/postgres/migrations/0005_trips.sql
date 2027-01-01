@@ -10,6 +10,7 @@ CREATE TABLE trips (
     depart     BIGINT      NOT NULL,
     speed      BIGINT      NOT NULL,
     cargo      JSONB       NOT NULL,
+    -- Must match ports.TripStatus: a new status needs a migration.
     status     TEXT        NOT NULL CHECK (status IN ('loading', 'travelling', 'arrived', 'cancelled')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
