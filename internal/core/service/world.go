@@ -297,6 +297,8 @@ func (x *World) Restore(ctx context.Context, tick int64) error {
 // crossed a zone edge to their new zone, and unloads arrivals. Arrivals
 // whose unload fails stay queued and are retried next tick; the error is
 // returned so the caller can log it.
+// Tick is not safe for concurrent use: it keeps retry backoff state
+// without a lock, so exactly one caller (the ticker) may drive it.
 func (x *World) Tick(ctx context.Context, tick int64) (Frame, error) {
 	x.advance(tick)
 	var errs []error
