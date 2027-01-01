@@ -10,10 +10,12 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/bots"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/ws"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/outbound/memory"
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
@@ -556,18 +559,54 @@ func TestBotNameHeldByPlayerIsNotAdopted(t *testing.T) {
 	}
 }
 
-func TestWaitBots(t *testing.T) {
-	done := make(chan struct{})
-	short, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-	if waitBots(short, done) {
-		t.Fatal("reported done while bots still ran")
+// countBot counts steps.
+type countBot struct{ n atomic.Int64 }
+
+func (b *countBot) Step(context.Context) error { b.n.Add(1); return nil }
+
+// TestStopLoopsWaitsForBots: after stop returns, no bot steps again.
+func TestStopLoopsWaitsForBots(t *testing.T) {
+	b := &countBot{}
+	a := &app{ledger: service.NewLedger(memory.NewLedgerStore()), bots: []bots.Bot{b}}
+	stop := startLoops(context.Background(), a, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	deadline := time.Now().Add(10 * time.Second)
+	for b.n.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("bot never stepped")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	close(done)
-	if !waitBots(context.Background(), done) {
-		t.Fatal("did not see the loop return")
+	if !stop(5 * time.Second) {
+		t.Fatal("loops did not stop")
+	}
+	n := b.n.Load()
+	time.Sleep(botInterval + botInterval/2)
+	if b.n.Load() != n {
+		t.Fatal("a bot stepped after stop returned")
 	}
 	if !halted(fmt.Errorf("x: %w", service.ErrHalted)) || halted(errors.New("other")) {
 		t.Fatal("halted misclassifies")
+	}
+}
+
+// TestRunStopsLoopsWhenListenFails: a listen error (port in use) returns
+// promptly, through the same stop path as a signal.
+func TestRunStopsLoopsWhenListenFails(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	errc := make(chan error, 1)
+	go func() {
+		errc <- run(context.Background(), config{addr: l.Addr().String()}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	select {
+	case err := <-errc:
+		if err == nil {
+			t.Fatal("run succeeded on a bound address")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return after the listen failed")
 	}
 }

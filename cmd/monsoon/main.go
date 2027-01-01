@@ -30,6 +30,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -300,18 +301,16 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	// then close the exchange and the database.
 	defer a.close()
 	defer a.gateway.Shutdown()
+	// Runs before the two defers above (LIFO) on every return path,
+	// including a failed listen.
+	stopLoops := startLoops(ctx, a, cfg.bots, log)
+	defer func() {
+		if !stopLoops(5 * time.Second) {
+			log.Warn("bots still stepping at shutdown")
+		}
+	}()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	go reconcileLoop(ctx, a.ledger, reconcileEvery, log)
-	botsDone := make(chan struct{})
-	if cfg.bots {
-		go func() {
-			defer close(botsDone)
-			bots.Run(ctx, botInterval, log, halted, a.bots...)
-		}()
-	} else {
-		close(botsDone)
-	}
 	log.Info("listening", "addr", cfg.addr, "port", Port, "postgres", cfg.databaseURL != "", "faucet", cfg.faucet)
 	select {
 	case err := <-errc:
@@ -320,11 +319,6 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	// A bot step in flight settles in the ledger even after ctx ends; let
-	// it finish before the exchange and the database close under it.
-	if !waitBots(shutdown, botsDone) {
-		log.Warn("bots still stepping at shutdown")
-	}
 	if err := srv.Shutdown(shutdown); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
@@ -334,13 +328,27 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 // halted reports errors that stop a bot for good.
 func halted(err error) bool { return errors.Is(err, service.ErrHalted) }
 
-// waitBots waits for the bot loop to return, or for ctx to end. It reports
-// whether the loop returned.
-func waitBots(ctx context.Context, done <-chan struct{}) bool {
-	select {
-	case <-done:
-		return true
-	case <-ctx.Done():
-		return false
+// startLoops runs the reconciliation loop and, if enabled, the bots on a
+// context of their own. The returned stop cancels them and waits up to
+// timeout for both to return, reporting whether they did. A bot step in
+// flight settles in the ledger even after cancel, so stop must return
+// before the exchange and the database close.
+func startLoops(ctx context.Context, a *app, runBots bool, log *slog.Logger) (stop func(timeout time.Duration) bool) {
+	loops, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { reconcileLoop(loops, a.ledger, reconcileEvery, log) })
+	if runBots {
+		wg.Go(func() { bots.Run(loops, botInterval, log, halted, a.bots...) })
+	}
+	return func(timeout time.Duration) bool {
+		cancel()
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+			return true
+		case <-time.After(timeout):
+			return false
+		}
 	}
 }
