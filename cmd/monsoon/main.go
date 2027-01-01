@@ -19,6 +19,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -138,6 +139,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	var epochs ports.EpochStore = &memory.EpochStore{}
 	var playerStore ports.PlayerStore = &memory.PlayerStore{}
 	var trips ports.TripStore = &memory.TripStore{}
+	var bands ports.BandStore = &memory.BandStore{}
 	closeFn := func() {}
 	if cfg.databaseURL != "" {
 		pool, err := pgxpool.New(ctx, cfg.databaseURL)
@@ -149,7 +151,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 			return nil, fmt.Errorf("migrate: %w", err)
 		}
 		store, epochs, closeFn = postgres.NewLedgerStore(pool), postgres.NewEpochStore(pool), pool.Close
-		playerStore, trips = postgres.NewPlayerStore(pool), postgres.NewTripStore(pool)
+		playerStore, trips, bands = postgres.NewPlayerStore(pool), postgres.NewTripStore(pool), postgres.NewBandStore(pool)
 	}
 	ledger := service.NewLedger(store)
 	goods := domain.Goods()
@@ -199,7 +201,10 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	// arrived while the server was down unload on the first tick.
 	world, err := service.NewWorld(coast, ledger, trips)
 	if err == nil {
-		err = restoreWorld(ctx, world, ticker.TickAt(time.Now()), log)
+		err = enableRaids(world, bands)
+		if err == nil {
+			err = restoreWorld(ctx, world, ticker.TickAt(time.Now()), log)
+		}
 	}
 	if err != nil {
 		closeFn()
@@ -412,4 +417,17 @@ func restoreWorld(ctx context.Context, world *service.World, tick int64, log *sl
 		return nil
 	}
 	return err
+}
+
+// enableRaids turns raids on with a fresh secret seed from crypto/rand.
+// The seed stays in memory: it is never logged or sent, and a new one per
+// start is fine because raid outcomes live in loot entries, not in rolls
+// recomputed later. An unusable seed refuses to start raids at all rather
+// than roll predictably.
+func enableRaids(world *service.World, bands ports.BandStore) error {
+	seed := make([]byte, 32)
+	if _, err := rand.Read(seed); err != nil {
+		return fmt.Errorf("raid seed: %w", err)
+	}
+	return world.EnableRaids(bands, seed)
 }
