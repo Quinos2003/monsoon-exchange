@@ -262,7 +262,9 @@ func newBots(ctx context.Context, marketAt func(port string) ws.Market, world do
 				return nil, err
 			} else if ok {
 				mm := bots.NewMarketMaker(market, name, g, bots.PortFair(port, g), seed)
-				mm.Levels, mm.Every = 2, botRequote
+				// Spread requotes over the cycle instead of every maker
+				// cancelling and reposting on the same tick.
+				mm.Levels, mm.Every, mm.Phase = 2, botRequote, int(seed%botRequote)
 				out = append(out, mm)
 			}
 		}

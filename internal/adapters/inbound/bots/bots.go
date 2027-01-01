@@ -68,8 +68,10 @@ type MarketMaker struct {
 	Qty       int64
 	MinPrice  int64
 	// Every > 1 requotes only every Every steps (or when nothing rests),
-	// to cut command volume.
+	// to cut command volume. Phase shifts which steps those are, so many
+	// makers with the same Every spread their requotes over the cycle.
 	Every   int
+	Phase   int
 	steps   int
 	market  Market
 	rng     *rand.Rand
@@ -96,7 +98,7 @@ func (b *MarketMaker) nextCOID() string {
 // Step requotes the ladder.
 func (b *MarketMaker) Step(ctx context.Context) error {
 	b.steps++
-	if b.Every > 1 && len(b.resting) > 0 && b.steps%b.Every != 0 {
+	if b.Every > 1 && len(b.resting) > 0 && (b.steps+b.Phase)%b.Every != 0 {
 		return nil
 	}
 	for _, id := range b.resting {
