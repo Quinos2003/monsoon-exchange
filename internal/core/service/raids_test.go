@@ -3,7 +3,10 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
 )
@@ -241,9 +244,10 @@ func TestEnableRaidsRefusesWeakSeeds(t *testing.T) {
 	}
 }
 
-// TestLootSurvivesRestartAsOnePerTrip: after a restart clears the memory
-// of raids, the loot entry's key still stops a second loot of the trip,
-// and a crash-retry of the same loot replays instead of taking twice.
+// TestLootSurvivesRestartAsOnePerTrip: after a crash and restart (raids
+// forgotten in memory, the band's cooldown not yet saved), the same attack
+// replays the same loot instead of failing or taking twice, and another
+// band still cannot loot the trip.
 func TestLootSurvivesRestartAsOnePerTrip(t *testing.T) {
 	ctx := context.Background()
 	w, l, bands := raidWorld(t)
@@ -251,32 +255,127 @@ func TestLootSurvivesRestartAsOnePerTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.RaiseBand(ctx, "ravi", "kaveri"); err != nil {
-		t.Fatal(err)
+	for _, p := range []string{"ravi", "kiran"} {
+		if _, err := w.RaiseBand(ctx, p, "kaveri"); err != nil {
+			t.Fatal(err)
+		}
 	}
+	saved := bands["ravi"] // as stored before the attack: ReadyAt 0
 	hit := findTick(t, trip.Caravan, 1, 60, domain.CaravanDefense(0), true)
-	if res, err := w.Attack(ctx, hit, "ravi", trip.Caravan); err != nil || !res.Hit {
-		t.Fatalf("%+v %v", res, err)
+	first, err := w.Attack(ctx, hit, "ravi", trip.Caravan)
+	if err != nil || !first.Hit {
+		t.Fatalf("%+v %v", first, err)
 	}
-	// Same loot again (a retry after a crash): replays, takes nothing more.
-	e, _ := domain.LootEntry(lootKey(trip.Caravan), "asha", trip.Caravan, "ravi", BandID, map[domain.Asset]int64{domain.Rice: 10})
-	if r, err := l.Post(ctx, WorldActor, e); err != nil || !r.Replayed {
-		t.Fatalf("retry of the loot: %+v %v", r, err)
-	}
+	bands["ravi"] = saved // the crash came before the band's save
 	restart, _ := NewWorld(domain.Coast(), l, &tripMap{})
 	if err := restart.EnableRaids(bands, raidSeed); err != nil {
 		t.Fatal(err)
 	}
 	restart.place(trip, hit)
-	if err := restart.restoreBands(ctx); err != nil {
+	if _, err := restart.restoreBands(ctx); err != nil {
 		t.Fatal(err)
 	}
-	next := findTick(t, trip.Caravan, hit+domain.AttackCooldown, hit+80, domain.CaravanDefense(0), true)
-	if _, err := restart.Attack(ctx, next, "ravi", trip.Caravan); !errors.Is(err, ErrAlreadyRaided) {
-		t.Fatalf("second loot after restart: %v", err)
+	retry, err := restart.Attack(ctx, hit, "ravi", trip.Caravan)
+	if err != nil || !retry.Hit || retry.Loot[domain.Rice] != first.Loot[domain.Rice] {
+		t.Fatalf("retry of the same attack: %+v %v", retry, err)
+	}
+	kiranHit := int64(-1)
+	for tick := hit; tick < hit+60; tick++ {
+		if domain.RaidHits(domain.RaidRoll(raidSeed, "kiran", trip.Caravan, tick), domain.BandStrength, domain.CaravanDefense(0)) {
+			kiranHit = tick
+			break
+		}
+	}
+	if kiranHit < 0 {
+		t.Fatal("no hitting tick for kiran")
+	}
+	if _, err := restart.Attack(ctx, kiranHit, "kiran", trip.Caravan); !errors.Is(err, ErrAlreadyRaided) {
+		t.Fatalf("a second band looted the trip after a restart: %v", err)
 	}
 	if bal(l, domain.CargoAccount("ravi", BandID), domain.Rice) != 10 || bal(l, domain.CargoAccount("asha", trip.Caravan), domain.Rice) != 30 {
 		t.Fatal("cargo moved more than once")
+	}
+}
+
+// blockingBands blocks every Save until released.
+type blockingBands struct {
+	bandMap
+	entered chan struct{} // closed when the first Save starts
+	release chan struct{}
+	once    *sync.Once
+}
+
+func (b blockingBands) Save(ctx context.Context, band domain.Band) error {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	return b.bandMap.Save(ctx, band)
+}
+
+// TestSlowBandSaveDoesNotStallTheTick: a steer whose save hangs leaves
+// the world ticking.
+func TestSlowBandSaveDoesNotStallTheTick(t *testing.T) {
+	ctx := context.Background()
+	w, _, _ := newTestWorld(t)
+	store := blockingBands{bandMap: bandMap{}, entered: make(chan struct{}), release: make(chan struct{}), once: &sync.Once{}}
+	if err := w.EnableRaids(store, raidSeed); err != nil {
+		t.Fatal(err)
+	}
+	raised := make(chan error, 1)
+	go func() { _, err := w.RaiseBand(ctx, "ravi", "kaveri"); raised <- err }()
+	<-store.entered // the save is now hanging
+	ticked := make(chan struct{})
+	go func() {
+		for tick := int64(1); tick <= 3; tick++ {
+			_, _ = w.Tick(ctx, tick)
+		}
+		close(ticked)
+	}()
+	select {
+	case <-ticked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a hanging band save stalled the tick")
+	}
+	close(store.release)
+	if err := <-raised; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRaidedForgottenOnArrival: the once-per-trip memory is dropped when
+// the caravan leaves the road, so it does not grow forever.
+func TestRaidedForgottenOnArrival(t *testing.T) {
+	ctx := context.Background()
+	w, _, _ := raidWorld(t)
+	trip, _ := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 40}, 0)
+	if _, err := w.RaiseBand(ctx, "ravi", "kaveri"); err != nil {
+		t.Fatal(err)
+	}
+	hit := findTick(t, trip.Caravan, 1, 60, domain.CaravanDefense(0), true)
+	if _, err := w.Attack(ctx, hit, "ravi", trip.Caravan); err != nil {
+		t.Fatal(err)
+	}
+	if !w.raided[trip.Caravan] {
+		t.Fatal("raid not remembered")
+	}
+	if _, err := w.Tick(ctx, trip.ArrivalTick()); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.raided) != 0 {
+		t.Fatalf("raided still holds %v after arrival", w.raided)
+	}
+}
+
+// TestRestoreReportsSkippedBands: a stored band that cannot be placed is
+// reported, not silently dropped, and does not stop the restore.
+func TestRestoreReportsSkippedBands(t *testing.T) {
+	w, _, _ := newTestWorld(t)
+	store := bandMap{"ravi": domain.Band{ID: "c9", Owner: "ravi"}}
+	if err := w.EnableRaids(store, raidSeed); err != nil {
+		t.Fatal(err)
+	}
+	err := w.Restore(context.Background(), 1)
+	if err == nil || errors.Is(err, ErrBandStoreUnavailable) || !strings.Contains(err.Error(), "skip stored band of ravi") {
+		t.Fatalf("got %v", err)
 	}
 }
 
