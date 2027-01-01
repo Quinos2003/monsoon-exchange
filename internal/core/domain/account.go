@@ -51,7 +51,15 @@ func CargoAccount(player, caravan string) AccountID {
 func GuildAccount(guild string) AccountID { return AccountID("guild:" + guild) }
 
 // TaxSink returns the system account a port's trade tax collects in.
-func TaxSink(port string) AccountID { return SystemAccount("tax-" + port) }
+func TaxSink(port string) AccountID { return SystemAccount(taxSinkPrefix + port) }
+
+const taxSinkPrefix = "tax-"
+
+// IsTaxSink reports whether id is some port's tax sink.
+func IsTaxSink(id AccountID) bool {
+	a, err := ParseAccount(id)
+	return err == nil && a.Kind == KindSystem && strings.HasPrefix(a.Owner, taxSinkPrefix) && len(a.Owner) > len(taxSinkPrefix)
+}
 
 // StakeSink is where guilds' port claim stakes go.
 var StakeSink = SystemAccount("stakes")

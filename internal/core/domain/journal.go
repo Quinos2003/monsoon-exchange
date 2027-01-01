@@ -264,6 +264,19 @@ func (e JournalEntry) checkTrade(ps []parsed) error {
 	if len(owners) != 2 {
 		return fail("is between exactly two players")
 	}
+	if tax != nil {
+		// The cap is a ledger rule, not only a service setting: tax is at
+		// most MaxTaxBps of the coin the buyer pays (TaxOn avoids overflow).
+		var paid int64
+		for _, p := range ps {
+			if p.Asset == Coin && p.Amount < 0 {
+				paid -= p.Amount
+			}
+		}
+		if tax.Amount > TaxOn(paid, MaxTaxBps) {
+			return fail(fmt.Sprintf("tax %d is over %d bps of %d", tax.Amount, MaxTaxBps, paid))
+		}
+	}
 	for _, o := range owners {
 		var coinSign, goodSign int
 		for _, p := range ps {
@@ -401,6 +414,15 @@ func (e JournalEntry) checkTransfer(ps []parsed) error {
 		if p.acct.Kind != want {
 			return fail(fmt.Sprintf("cannot %s %s: wrong account kind", verb(p.Posting), p.Account))
 		}
+	}
+	// Neither kind may touch the mint, the one account allowed to go
+	// negative: a payout spends only collected tax, and a fee lands only
+	// in a sink that holds spent coin.
+	switch {
+	case e.Kind == EntryPayout && !IsTaxSink(src):
+		return fail("pays out of a port's tax sink only")
+	case e.Kind == EntryFee && dst != StakeSink && dst != EscortSink && !IsTaxSink(dst):
+		return fail("pays into the stake, escort or a tax sink only")
 	}
 	return nil
 }
