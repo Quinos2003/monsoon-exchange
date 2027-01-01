@@ -128,6 +128,7 @@ type app struct {
 	handler   http.Handler
 	gateway   *ws.Gateway
 	world     *service.World
+	guilds    *service.Guilds
 	exchanges map[string]*service.Exchange
 	ledger    *service.Ledger
 	bots      []bots.Bot
@@ -140,6 +141,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	var playerStore ports.PlayerStore = &memory.PlayerStore{}
 	var trips ports.TripStore = &memory.TripStore{}
 	var bands ports.BandStore = &memory.BandStore{}
+	var guildStore ports.GuildStore = &memory.GuildStore{}
 	closeFn := func() {}
 	if cfg.databaseURL != "" {
 		pool, err := pgxpool.New(ctx, cfg.databaseURL)
@@ -152,6 +154,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 		}
 		store, epochs, closeFn = postgres.NewLedgerStore(pool), postgres.NewEpochStore(pool), pool.Close
 		playerStore, trips, bands = postgres.NewPlayerStore(pool), postgres.NewTripStore(pool), postgres.NewBandStore(pool)
+		guildStore = postgres.NewGuildStore(pool)
 	}
 	ledger := service.NewLedger(store)
 	goods := domain.Goods()
@@ -211,6 +214,15 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 		return nil, fmt.Errorf("world: %w", err)
 	}
 	gw.AttachWorld(world)
+	guilds, err := service.NewGuilds(ctx, guildStore, ledger, coast)
+	if err != nil {
+		closeFn()
+		return nil, fmt.Errorf("guilds: %w", err)
+	}
+	for _, x := range exchanges {
+		x.SetTaxPolicy(guilds)
+	}
+	gw.AttachGuilds(guilds, world.Now)
 	botList, err := newBots(ctx, gw.Market, coast, ledger, playerStore, goods, log)
 	if err != nil {
 		closeFn()
@@ -230,7 +242,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 		}
 		fmt.Fprintln(w, "ok")
 	})
-	return &app{handler: mux, gateway: gw, world: world, exchanges: exchanges, ledger: ledger, bots: botList, close: closeFn}, nil
+	return &app{handler: mux, gateway: gw, world: world, guilds: guilds, exchanges: exchanges, ledger: ledger, bots: botList, close: closeFn}, nil
 }
 
 // botSecretHash is the stored hash of every bot: 32 zero bytes. No known
@@ -283,6 +295,10 @@ func newBots(ctx context.Context, marketAt func(port string) ws.Market, world do
 				// Spread requotes over the cycle instead of every maker
 				// cancelling and reposting on the same tick.
 				mm.Levels, mm.Every, mm.Phase = 2, botRequote, int(seed%botRequote)
+				mm.Factor = func() int64 {
+					season, _ := domain.SeasonAt(ticker.TickAt(time.Now()))
+					return season.PricePct(g)
+				}
 				out = append(out, mm)
 			}
 		}
@@ -302,6 +318,39 @@ func newBots(ctx context.Context, marketAt func(port string) ws.Market, world do
 // difference.
 func botCount(world domain.World, goods []domain.Asset) int {
 	return len(world.Ports) * (len(goods) + 1)
+}
+
+// seasonalWorld ticks the world and, when a season begins, pays out port
+// taxes and tells every client once. SeasonTick keeps reporting a new
+// season on each tick until every payout succeeded, so the announcement
+// is tracked here. Only the ticker calls Tick.
+type seasonalWorld struct {
+	world interface {
+		Tick(ctx context.Context, tick int64) (service.Frame, error)
+	}
+	guilds interface {
+		SeasonTick(ctx context.Context, tick int64) (domain.Season, bool, error)
+	}
+	gw        interface{ PublishRealm() }
+	announced int64 // start tick of the season last announced
+	nextTry   int64 // after a failed season tick, the next tick to try again
+}
+
+func (s *seasonalWorld) Tick(ctx context.Context, tick int64) (service.Frame, error) {
+	f, err := s.world.Tick(ctx, tick)
+	if tick < s.nextTry {
+		return f, err // a failing payout retries about once a second, not at 20 Hz
+	}
+	_, began, serr := s.guilds.SeasonTick(ctx, tick)
+	s.nextTry = 0
+	if serr != nil {
+		s.nextTry = tick + domain.TicksPerSecond
+	}
+	if _, start := domain.SeasonAt(tick); began && start != s.announced {
+		s.announced = start
+		s.gw.PublishRealm()
+	}
+	return f, errors.Join(err, serr)
 }
 
 // framePublishEvery sends clients every 2nd world tick (10 Hz).
@@ -390,7 +439,8 @@ func startLoops(ctx context.Context, a *app, runBots bool, log *slog.Logger) (st
 	loops, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() { reconcileLoop(loops, a.ledger, reconcileEvery, log) })
-	wg.Go(func() { ticker.Run(loops, a.world, a.gateway, framePublishEvery, time.Now, log) })
+	season := &seasonalWorld{world: a.world, guilds: a.guilds, gw: a.gateway, announced: -1}
+	wg.Go(func() { ticker.Run(loops, season, a.gateway, framePublishEvery, time.Now, log) })
 	if runBots {
 		wg.Go(func() { bots.Run(loops, botInterval, log, halted, a.bots...) })
 	}
