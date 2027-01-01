@@ -60,9 +60,20 @@
           <p>From <span id="dispatch-from"></span> to <select id="dispatch-to"></select></p>
           <label>Good <select id="dispatch-good"></select></label>
           <label>Quantity <input id="dispatch-qty" inputmode="numeric" value="10" /></label>
+          <label>Escorts (25 coins each)
+            <select id="dispatch-escorts">
+              <option>0</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option>
+            </select>
+          </label>
           <button>Dispatch</button>
         </form>
         <p id="dispatch-msg"></p>
+        <h3>Raiders</h3>
+        <div class="row">
+          <button id="raise-band" type="button">Raise band here</button>
+          <button id="dock-band" type="button">Dock</button>
+        </div>
+        <p id="raid-msg"></p>
       </aside>
     </div>
     <script type="module" src="/src/main.ts"></script>
