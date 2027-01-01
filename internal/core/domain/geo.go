@@ -40,6 +40,17 @@ func isqrt(n int64) int64 {
 // Path is a polyline of at least two points.
 type Path []Point
 
+// inRange reports whether every point is within MaxCoord, which keeps
+// Dist and Length from overflowing.
+func (p Path) inRange() bool {
+	for _, q := range p {
+		if !q.inRange() {
+			return false
+		}
+	}
+	return true
+}
+
 // Length returns the path's length in metres: the sum of its segments,
 // each rounded down.
 func (p Path) Length() int64 {
@@ -52,8 +63,11 @@ func (p Path) Length() int64 {
 
 // At returns the point d metres along the path, clamped to its ends.
 // Within a segment the position is interpolated with integer division, so
-// it is exact and identical everywhere.
+// it is exact and identical everywhere. An empty path returns the origin.
 func (p Path) At(d int64) Point {
+	if len(p) == 0 {
+		return Point{}
+	}
 	if d <= 0 || len(p) == 1 {
 		return p[0]
 	}

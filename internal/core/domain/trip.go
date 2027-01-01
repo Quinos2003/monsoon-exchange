@@ -11,6 +11,10 @@ var ErrInvalidTrip = errors.New("invalid trip")
 // TicksPerSecond is the world simulation rate.
 const TicksPerSecond = 20
 
+// MaxDepart bounds departure ticks (about 1.7 billion years at
+// TicksPerSecond) so ArrivalTick cannot overflow.
+const MaxDepart = 1 << 50
+
 // Trip is one caravan journey along a route. Movement is a pure function
 // of the tick: a caravan that left at Depart has covered
 // (tick-Depart)*Speed metres, capped at the route's length. Any server can
@@ -35,9 +39,9 @@ func (t Trip) Validate() error {
 		return bad("owner")
 	case t.Speed <= 0 || t.Speed > 10_000:
 		return bad("speed")
-	case t.Depart < 0:
+	case t.Depart < 0 || t.Depart > MaxDepart:
 		return bad("departure tick")
-	case len(t.Route.Path) < 2 || t.Route.Path.Length() == 0:
+	case len(t.Route.Path) < 2 || !t.Route.Path.inRange() || t.Route.Path.Length() == 0:
 		return bad("route")
 	case len(t.Cargo) == 0:
 		return bad("empty cargo")
@@ -53,11 +57,11 @@ func (t Trip) Validate() error {
 // Travelled returns the metres covered by tick, between 0 and the route's
 // length.
 func (t Trip) Travelled(tick int64) int64 {
-	length := t.Route.Path.Length()
-	elapsed := tick - t.Depart
-	if elapsed <= 0 {
+	if tick <= t.Depart { // compare first: tick - Depart can wrap
 		return 0
 	}
+	length := t.Route.Path.Length()
+	elapsed := tick - t.Depart
 	if elapsed >= length/t.Speed+1 { // also avoids overflow below
 		return length
 	}
