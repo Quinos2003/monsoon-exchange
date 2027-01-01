@@ -468,3 +468,45 @@ func TestRestartReleasesOrphanHolds(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBotsProvideLiquidity(t *testing.T) {
+	srv, a := newServer(t, config{})
+	watcher := dial(t, srv)
+	watcher.register("watcher")
+	ctx := context.Background()
+	for range 20 {
+		for _, b := range a.bots {
+			if err := b.Step(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, g := range []domain.Asset{domain.Rice, domain.Indigo} {
+		bids, asks, err := a.exchange.Depth(g, 0)
+		if err != nil || len(bids) == 0 || len(asks) == 0 {
+			t.Fatalf("%s depth %v %v %v", g, bids, asks, err)
+		}
+		if bids[0].Price >= asks[0].Price {
+			t.Fatalf("%s crossed", g)
+		}
+	}
+	// Bot orders reach connected clients through the publishing market.
+	for {
+		b := watcher.next(ws.TypeBook)
+		if len(b["bids"].([]any)) > 0 {
+			break
+		}
+	}
+	if err := a.ledger.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBotNamesCannotBeClaimed(t *testing.T) {
+	srv, _ := newServer(t, config{})
+	c := dial(t, srv)
+	c.send(ws.Inbound{Type: "hello", Player: "mm-rice"})
+	if e := c.next(ws.TypeError); e["code"] != ws.CodeNameTaken {
+		t.Fatalf("got %v", e)
+	}
+}

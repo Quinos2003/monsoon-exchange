@@ -12,13 +12,17 @@
 //	                      drive a player's session.
 //	MONSOON_FAUCET        "1" grants new players a starting purse; off otherwise
 //	MONSOON_MAX_PLAYERS   cap on registered players (default 1000)
+//	MONSOON_BOTS          "off" stops the liquidity bots from trading (their
+//	                      names stay reserved)
 package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -31,6 +35,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/bots"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/ws"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/outbound/memory"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/outbound/postgres"
@@ -42,10 +47,13 @@ import (
 // Port is the single P1 port.
 const Port = "kaveri"
 
-// Starting purse for new players.
+// Starting purses.
 const (
 	startingCoins = 1_000 * domain.CowriesPerCoin
 	startingGoods = 50
+	botCoins      = 1_000_000 * domain.CowriesPerCoin
+	botGoods      = 20_000
+	botInterval   = time.Second
 )
 
 const defaultMaxPlayers = 1000
@@ -56,12 +64,14 @@ type config struct {
 	origins     []string
 	faucet      bool
 	maxPlayers  int
+	bots        bool
 	gateway     ws.Config
 }
 
 func configFromEnv() (config, error) {
 	c := config{addr: os.Getenv("MONSOON_ADDR"), databaseURL: os.Getenv("DATABASE_URL"),
-		faucet: os.Getenv("MONSOON_FAUCET") == "1", maxPlayers: defaultMaxPlayers}
+		faucet: os.Getenv("MONSOON_FAUCET") == "1", maxPlayers: defaultMaxPlayers,
+		bots: os.Getenv("MONSOON_BOTS") != "off"}
 	if c.addr == "" {
 		c.addr = "127.0.0.1:8080"
 	}
@@ -115,6 +125,7 @@ type app struct {
 	gateway  *ws.Gateway
 	exchange *service.Exchange
 	ledger   *service.Ledger
+	bots     []bots.Bot
 	close    func()
 }
 
@@ -158,10 +169,16 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	if maxPlayers <= 0 {
 		maxPlayers = defaultMaxPlayers
 	}
-	players := service.NewPlayers(playerStore, ledger, Port, purse, maxPlayers)
+	// Bots are rows in the player store too; the cap is for people.
+	players := service.NewPlayers(playerStore, ledger, Port, purse, maxPlayers+botCount(goods))
 	gwCfg := cfg.gateway
 	gwCfg.OriginPatterns = cfg.origins
 	gw := ws.New(exchange, ledger, players, goods, gwCfg, log)
+	botList, err := newBots(ctx, gw.Market(), ledger, playerStore, goods)
+	if err != nil {
+		closeFn()
+		return nil, err
+	}
 
 	mux := http.NewServeMux()
 	mux.Handle("GET /ws", gw)
@@ -174,8 +191,48 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 		}
 		fmt.Fprintln(w, "ok")
 	})
-	return &app{handler: mux, gateway: gw, exchange: exchange, ledger: ledger, close: closeFn}, nil
+	return &app{handler: mux, gateway: gw, exchange: exchange, ledger: ledger, bots: botList, close: closeFn}, nil
 }
+
+// newBots reserves the bot names in the player store (before the server
+// accepts anyone, so players cannot claim them), funds each bot once and
+// returns one market maker per good and two takers. They trade through the
+// gateway's publishing market so clients see their orders.
+func newBots(ctx context.Context, market ws.Market, ledger *service.Ledger, store ports.PlayerStore, goods []domain.Asset) ([]bots.Bot, error) {
+	purse := service.Purse{domain.Coin: botCoins}
+	for _, g := range goods {
+		purse[g] = botGoods
+	}
+	fund := func(name string) error {
+		// The stored hash is random bytes: no secret maps to it, so nobody
+		// can log in as a bot. On restart the name is already ours.
+		hash := make([]byte, 32)
+		rand.Read(hash)
+		if err := store.Register(ctx, name, hash, math.MaxInt); err != nil && !errors.Is(err, ports.ErrPlayerExists) {
+			return fmt.Errorf("reserve bot %s: %w", name, err)
+		}
+		return service.MintPurse(ctx, ledger, Port, "bots:"+Port, "bots:"+name, name, purse)
+	}
+	var out []bots.Bot
+	for i, g := range goods {
+		name := "mm-" + strings.ToLower(string(g))
+		if err := fund(name); err != nil {
+			return nil, err
+		}
+		out = append(out, bots.NewMarketMaker(market, name, g, bots.FairPrices[g], uint64(i+1)))
+	}
+	for i := 1; i <= 2; i++ {
+		name := fmt.Sprintf("taker-%d", i)
+		if err := fund(name); err != nil {
+			return nil, err
+		}
+		out = append(out, bots.NewTaker(market, name, goods, uint64(100+i)))
+	}
+	return out, nil
+}
+
+// botCount is how many bots newBots creates.
+func botCount(goods []domain.Asset) int { return len(goods) + 2 }
 
 // reconcileEvery is how often the ledger is checked for drift.
 const reconcileEvery = time.Minute
@@ -226,6 +283,9 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	go reconcileLoop(ctx, a.ledger, reconcileEvery, log)
+	if cfg.bots {
+		go bots.Run(ctx, botInterval, log, a.bots...)
+	}
 	log.Info("listening", "addr", cfg.addr, "port", Port, "postgres", cfg.databaseURL != "", "faucet", cfg.faucet)
 	select {
 	case err := <-errc:
