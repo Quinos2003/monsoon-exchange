@@ -51,10 +51,11 @@ const (
 	EntryRelease = "release"
 	EntryLoad    = "load"
 	EntryUnload  = "unload"
+	EntryLoot    = "loot"
 )
 
 var knownKinds = map[string]bool{EntryMint: true, EntryTrade: true, EntryHold: true, EntryRelease: true,
-	EntryLoad: true, EntryUnload: true}
+	EntryLoad: true, EntryUnload: true, EntryLoot: true}
 
 // MaxPostings caps the size of a single entry.
 const MaxPostings = 64
@@ -154,6 +155,7 @@ func (e JournalEntry) checkBalanced() error {
 //     account at the same port.
 //   - release: the reverse of hold.
 //   - load and unload: see checkCargo.
+//   - loot: see checkLoot.
 func (e JournalEntry) checkKind(ps []parsed) error {
 	bad := func(p parsed, why string) error {
 		return fmt.Errorf("%w: %s entry cannot %s %s: %s", ErrInvalidEntry, e.Kind, verb(p.Posting), p.Account, why)
@@ -172,6 +174,8 @@ func (e JournalEntry) checkKind(ps []parsed) error {
 		return e.checkTrade(ps)
 	case EntryLoad, EntryUnload:
 		return e.checkCargo(ps)
+	case EntryLoot:
+		return e.checkLoot(ps)
 	case EntryHold, EntryRelease:
 		from, to := KindPlayer, KindHold
 		if e.Kind == EntryRelease {
@@ -283,6 +287,35 @@ func (e JournalEntry) checkCargo(ps []parsed) error {
 		if p.acct.Owner != ps[0].acct.Owner {
 			return fail("stays with one player")
 		}
+	}
+	return nil
+}
+
+// checkLoot requires that a raid moves goods from exactly one caravan's
+// cargo into exactly one other player's cargo (the raiding band's). Loot
+// never touches port accounts, coin or the raider's own caravans.
+func (e JournalEntry) checkLoot(ps []parsed) error {
+	fail := func(why string) error { return fmt.Errorf("%w: loot %s", ErrInvalidEntry, why) }
+	var src, dst *parsed
+	for i := range ps {
+		p := &ps[i]
+		if p.acct.Kind != KindCargo {
+			return fail("moves cargo to cargo only")
+		}
+		if p.Asset == Coin {
+			return fail("takes goods only")
+		}
+		side := &dst
+		if p.Amount < 0 {
+			side = &src
+		}
+		if *side != nil && (*side).Account != p.Account {
+			return fail("moves between exactly two accounts")
+		}
+		*side = p
+	}
+	if src.acct.Owner == dst.acct.Owner {
+		return fail("is between two players")
 	}
 	return nil
 }
@@ -484,6 +517,25 @@ func CargoEntry(key, kind, port, player, caravan string, goods map[Asset]int64) 
 			return JournalEntry{}, fmt.Errorf("%w: %s amount must be positive, got %d", ErrInvalidEntry, a, n)
 		}
 		e.Postings = append(e.Postings, Posting{from, a, -n}, Posting{to, a, n})
+	}
+	return e, e.Validate()
+}
+
+// LootEntry builds the entry moving loot from the victim's caravan cargo
+// to the raider's band cargo.
+func LootEntry(key, victim, caravan, raider, band string, loot map[Asset]int64) (JournalEntry, error) {
+	assets := make([]Asset, 0, len(loot))
+	for a := range loot {
+		assets = append(assets, a)
+	}
+	sort.Slice(assets, func(i, j int) bool { return assets[i] < assets[j] })
+	e := JournalEntry{IdempotencyKey: key, Kind: EntryLoot}
+	for _, a := range assets {
+		n := loot[a]
+		if n <= 0 {
+			return JournalEntry{}, fmt.Errorf("%w: %s loot must be positive, got %d", ErrInvalidEntry, a, n)
+		}
+		e.Postings = append(e.Postings, Posting{CargoAccount(victim, caravan), a, -n}, Posting{CargoAccount(raider, band), a, n})
 	}
 	return e, e.Validate()
 }
