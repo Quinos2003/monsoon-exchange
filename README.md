@@ -128,7 +128,9 @@ Server settings (all optional):
 | `MONSOON_FAUCET` | off | `1` grants each new player one starting purse |
 | `MONSOON_MAX_PLAYERS` | `1000` | registration cap |
 
-Players register by saying hello with a new name; the welcome carries a secret shown once, which every later hello must present.
+Players register by saying hello with a new name; the welcome carries a secret shown once, which every later hello must present. If the connection drops before the welcome arrives, the secret is lost and the name stays taken; the player must register under a new name.
+
+Hellos are rate-limited per client IP, taken from the TCP peer address. Behind a reverse proxy every client shares the proxy's IP and therefore one bucket; `X-Forwarded-For` is not read. The limiter forgets every IP once it tracks more than 10,000, so a flood of distinct IPs resets everyone's budget.
 
 Secrets live only in a gitignored `.env`.
 
