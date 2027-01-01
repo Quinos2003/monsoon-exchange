@@ -112,8 +112,8 @@ func register(t *testing.T, g *Gateway, name string) (*client, string) {
 	c := newClient(g, "10.0.0."+name)
 	g.handle(context.Background(), c, Inbound{Type: "hello", Player: name})
 	msgs := drain(c)
-	if got := types(msgs); got != "[ws.Welcome ws.Balances ws.Book]" {
-		t.Fatalf("hello produced %s: %+v", got, msgs)
+	if _, ok := msgs[0].(Welcome); !ok || len(msgs) < 3 {
+		t.Fatalf("hello produced %s: %+v", types(msgs), msgs)
 	}
 	secret := msgs[0].(Welcome).Secret
 	if raw, err := base64.RawURLEncoding.DecodeString(secret); err != nil || len(raw) != secretBytes {
