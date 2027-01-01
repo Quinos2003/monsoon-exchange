@@ -29,7 +29,9 @@ func Run(t *testing.T, newLog func(t *testing.T) Log) {
 	t.Run("StoresCopies", func(t *testing.T) { copies(t, newLog(t)) })
 	t.Run("RejectsMalformedRecords", func(t *testing.T) { malformed(t, newLog(t)) })
 	t.Run("ClientOrderIDsExact", func(t *testing.T) { clientOrderIDs(t, newLog(t)) })
-	t.Run("RandomEpochVerifies", func(t *testing.T) { randomEpoch(t, newLog(t)) })
+	t.Run("RandomEpochVerifies", func(t *testing.T) { randomEpoch(t, newLog(t), domain.Rice) })
+	// Tampering a later good catches a verifier that stops after the first.
+	t.Run("TamperedSecondGoodFails", func(t *testing.T) { randomEpoch(t, newLog(t), domain.Salt) })
 }
 
 // clientOrderIDs stores every id shape the domain accepts that a text or
@@ -144,8 +146,9 @@ func malformed(t *testing.T, l Log) {
 }
 
 // randomEpoch drives real books with random commands, logs what they did
-// as the exchange would, and checks the read-back log replays exactly.
-func randomEpoch(t *testing.T, l Log) {
+// as the exchange would, and checks the read-back log replays exactly and
+// that one tampered record on tampered fails verification.
+func randomEpoch(t *testing.T, l Log, tampered domain.Asset) {
 	goods := []domain.Asset{domain.Rice, domain.Salt}
 	rng := rand.New(rand.NewPCG(11, 3))
 	for _, g := range goods {
@@ -179,7 +182,7 @@ func randomEpoch(t *testing.T, l Log) {
 		t.Fatal(err)
 	}
 	// A tampered event must fail verification.
-	bad := ports.MarketRecord{Port: "kaveri", Epoch: 5, Good: domain.Rice,
+	bad := ports.MarketRecord{Port: "kaveri", Epoch: 5, Good: tampered,
 		Cancel: &domain.CancelOrder{Player: "p0", OrderID: 1 << 30}, Events: []domain.Event{{Seq: 1 << 20, Kind: domain.EvCancelled}}}
 	if err := l.Append(ctx, bad); err != nil {
 		t.Fatal(err)
