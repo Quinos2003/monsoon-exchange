@@ -9,8 +9,12 @@ import (
 )
 
 // VerifyEpoch replays one epoch's logged commands for each good through a
-// fresh book and checks every event matches the log. A nil error means the
-// log is complete and the engine is deterministic for that epoch.
+// fresh book and checks every event matches the log. A nil error means
+// every logged command replays to the logged events. It does not prove the
+// log is complete: a record missing from the middle shifts later sequence
+// numbers and fails, but an empty epoch or a log cut off at the tail
+// replays cleanly. Callers that need completeness must also check the
+// record count or last Seq against the ledger.
 func VerifyEpoch(ctx context.Context, log ports.EventLogReader, port string, epoch int64, goods []domain.Asset) error {
 	for _, g := range goods {
 		recs, err := log.Records(ctx, port, epoch, g)

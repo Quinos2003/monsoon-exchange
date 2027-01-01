@@ -93,7 +93,9 @@ func (l *EventLog) Append(ctx context.Context, r ports.MarketRecord) error {
 	return err
 }
 
-// Records implements ports.EventLogReader.
+// Records implements ports.EventLogReader. ORDER BY id is the contract
+// (append order), not a nicety: without it Postgres may return rows in any
+// order, and replay would fail even though tests happen to pass.
 func (l *EventLog) Records(ctx context.Context, port string, epoch int64, good domain.Asset) ([]ports.MarketRecord, error) {
 	rows, err := l.pool.Query(ctx, `SELECT command, events FROM market_records
 		WHERE port = $1 AND epoch = $2 AND good = $3 ORDER BY id`, port, epoch, string(good))
