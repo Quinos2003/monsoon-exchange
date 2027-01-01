@@ -27,6 +27,7 @@ import (
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/ws"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/outbound/memory"
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
+	"github.com/Quinos2003/monsoon-exchange/internal/core/ports"
 	"github.com/Quinos2003/monsoon-exchange/internal/core/service"
 )
 
@@ -575,10 +576,12 @@ type countBot struct{ n atomic.Int64 }
 
 func (b *countBot) Step(context.Context) error { b.n.Add(1); return nil }
 
-// TestStopLoopsWaitsForBots: after stop returns, no bot steps again.
+// TestStopLoopsWaitsForBots: after stop returns, no bot steps again and
+// the world ticker has stopped too.
 func TestStopLoopsWaitsForBots(t *testing.T) {
 	b := &countBot{}
-	a := &app{ledger: service.NewLedger(memory.NewLedgerStore()), bots: []bots.Bot{b}}
+	_, a := newServer(t, config{})
+	a.bots = []bots.Bot{b} // the real loops (reconcile, world ticker) with a counting bot
 	stop := startLoops(context.Background(), a, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	deadline := time.Now().Add(10 * time.Second)
 	for b.n.Load() == 0 {
@@ -645,5 +648,104 @@ func TestGoodsAreLocalToPorts(t *testing.T) {
 	}
 	if _, asks, _ := a.exchanges["saltmere"].Depth(domain.Rice, 1); len(asks) != 0 {
 		t.Fatal("order leaked to saltmere's book")
+	}
+}
+
+// TestCaravanHaulsRiceToSaltmere: dispatch over the socket, watch the
+// caravan leave kaveri, and sell the rice once it lands at saltmere.
+func TestCaravanHaulsRiceToSaltmere(t *testing.T) {
+	srv, a := newServer(t, withFaucet)
+	c := dial(t, srv)
+	c.register("asha")
+	if m := c.next(ws.TypeWorld); len(m["ports"].([]any)) != 5 {
+		t.Fatalf("map %v", m)
+	}
+	c.send(ws.Inbound{Type: "dispatch", ReqID: "d", From: Port, To: "saltmere", Cargo: map[string]int64{"RICE": 20}})
+	d := c.next(ws.TypeDispatched)
+	if d["reqId"] != "d" || d["caravan"] == "" {
+		t.Fatalf("dispatched %v", d)
+	}
+	for {
+		b := c.next(ws.TypeBalances)
+		if b["port"] == Port && b["spendable"].(map[string]any)["RICE"].(float64) == startingGoods-20 {
+			break
+		}
+	}
+	ctx := context.Background()
+	depart, arrive := int64(d["depart"].(float64)), int64(d["arrive"].(float64))
+	f, err := a.world.Tick(ctx, depart+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.gateway.PublishFrame(ctx, f)
+	if cs := c.next(ws.TypeCaravans)["caravans"].([]any); len(cs) != 1 || cs[0].(map[string]any)["owner"] != "asha" {
+		t.Fatalf("caravans %v", cs)
+	}
+	f, err = a.world.Tick(ctx, arrive)
+	if err != nil || len(f.Arrivals) != 1 {
+		t.Fatalf("arrivals %v %v", f.Arrivals, err)
+	}
+	a.gateway.PublishFrame(ctx, f)
+	if ar := c.next(ws.TypeArrival); ar["to"] != "saltmere" || ar["cargo"].(map[string]any)["RICE"].(float64) != 20 {
+		t.Fatalf("arrival %v", ar)
+	}
+	if b := c.next(ws.TypeBalances); b["port"] != "saltmere" || b["spendable"].(map[string]any)["RICE"].(float64) != 20 {
+		t.Fatalf("saltmere balances %v", b)
+	}
+	c.send(ws.Inbound{Type: "place", ReqID: "s", Port: "saltmere", Good: "RICE", COID: "s", Side: "sell", OrderType: "limit", Price: 1500, Qty: 20})
+	if ev := c.next(ws.TypeAck)["events"].([]any)[1].(map[string]any); ev["kind"] != "rested" {
+		t.Fatalf("sell at saltmere %v", ev)
+	}
+	if err := a.ledger.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// badTripStore serves one good and one poisoned trip, or fails outright.
+type badTripStore struct {
+	ports.TripStore
+	down bool
+	good domain.Trip
+}
+
+func (s *badTripStore) Active(context.Context) ([]ports.TripRecord, error) {
+	if s.down {
+		return nil, errors.New("connection refused")
+	}
+	poisoned := s.good
+	poisoned.Caravan, poisoned.Speed = "c0", 0 // would divide by zero
+	return []ports.TripRecord{{Trip: poisoned, Status: ports.TripTravelling}, {Trip: s.good, Status: ports.TripTravelling}}, nil
+}
+
+// TestRestoreWorldBootsPastBadRecords: one poisoned trip row is logged and
+// skipped, the good caravan is on the map, and only an unreadable store
+// stops the boot.
+func TestRestoreWorldBootsPastBadRecords(t *testing.T) {
+	ctx := context.Background()
+	coast := domain.Coast()
+	route, _ := coast.RouteBetween("kaveri", "saltmere")
+	good := domain.Trip{Caravan: "c1", Owner: "asha", Route: route, Speed: 8, Cargo: map[domain.Asset]int64{domain.Rice: 1}}
+	store := &badTripStore{TripStore: &memory.TripStore{}, good: good}
+	world, err := service.NewWorld(coast, service.NewLedger(memory.NewLedgerStore()), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	if err := restoreWorld(ctx, world, 10, slog.New(slog.NewTextHandler(&logs, nil))); err != nil {
+		t.Fatalf("a bad record stopped the boot: %v", err)
+	}
+	if !strings.Contains(logs.String(), "c0") {
+		t.Fatalf("skipped record not logged: %s", logs.String())
+	}
+	total := 0
+	for _, n := range world.Caravans() {
+		total += n
+	}
+	if total != 1 {
+		t.Fatalf("%d caravans on the map, want the good one", total)
+	}
+	store.down = true
+	if err := restoreWorld(ctx, world, 10, slog.New(slog.NewTextHandler(io.Discard, nil))); !errors.Is(err, service.ErrTripStoreUnavailable) {
+		t.Fatalf("unreadable store: got %v", err)
 	}
 }

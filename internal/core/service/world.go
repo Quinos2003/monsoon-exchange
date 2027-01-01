@@ -35,6 +35,11 @@ var ErrUnknownPort = errors.New("unknown port")
 // twice; use the returned trip's Caravan to follow it.
 var ErrLoadPending = errors.New("caravan load pending")
 
+// ErrTripStoreUnavailable wraps a Restore failure to read the trip store at
+// all. Any other Restore error reports individual records that were
+// skipped or queued for retry, and the world still runs.
+var ErrTripStoreUnavailable = errors.New("trip store unavailable")
+
 // CaravanView is a caravan as clients see it.
 type CaravanView struct {
 	Caravan   string
@@ -103,10 +108,14 @@ type World struct {
 	store  ports.TripStore
 
 	mu         sync.Mutex
+	now        int64 // the latest tick seen by Restore or Tick
 	zones      map[domain.ZoneID]*zone
 	pending    []domain.Trip // arrived, unload not yet posted
 	loading    []domain.Trip // load failed for a reason other than funds
 	cancelling []string      // load refused, TripCancelled not yet stored
+	// backoff spaces out retries of a failing load or unload, keyed by
+	// loadKey or unloadKey. Only Tick reads or writes it.
+	backoff map[string]retryState
 }
 
 // NewWorld validates w and returns an empty world. Call Restore before the
@@ -115,7 +124,7 @@ func NewWorld(w domain.World, ledger ports.Ledger, store ports.TripStore) (*Worl
 	if err := w.Validate(); err != nil {
 		return nil, err
 	}
-	x := &World{world: w, ledger: ledger, store: store, zones: map[domain.ZoneID]*zone{}}
+	x := &World{world: w, ledger: ledger, store: store, zones: map[domain.ZoneID]*zone{}, backoff: map[string]retryState{}}
 	for _, id := range w.Zones() {
 		x.zones[id] = &zone{id: id, trips: map[string]domain.Trip{}}
 	}
@@ -124,6 +133,20 @@ func NewWorld(w domain.World, ledger ports.Ledger, store ports.TripStore) (*Worl
 
 // Map returns the static world.
 func (x *World) Map() domain.World { return x.world }
+
+// Now returns the latest tick passed to Restore or Tick: the departure
+// tick for caravans dispatched now.
+func (x *World) Now() int64 {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.now
+}
+
+func (x *World) advance(tick int64) {
+	x.mu.Lock()
+	x.now = max(x.now, tick)
+	x.mu.Unlock()
+}
 
 func loadKey(caravan string) string   { return "load:" + caravan }
 func unloadKey(caravan string) string { return "unload:" + caravan }
@@ -238,9 +261,10 @@ func (x *World) checkStored(t domain.Trip) error {
 // in memory, so after a crash Restore retries that trip's load, which can
 // start it if the owner now holds the goods. The ledger stays consistent.
 func (x *World) Restore(ctx context.Context, tick int64) error {
+	x.advance(tick)
 	recs, err := x.store.Active(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrTripStoreUnavailable, err)
 	}
 	var errs []error
 	for _, r := range recs {
@@ -273,7 +297,10 @@ func (x *World) Restore(ctx context.Context, tick int64) error {
 // crossed a zone edge to their new zone, and unloads arrivals. Arrivals
 // whose unload fails stay queued and are retried next tick; the error is
 // returned so the caller can log it.
+// Tick is not safe for concurrent use: it keeps retry backoff state
+// without a lock, so exactly one caller (the ticker) may drive it.
 func (x *World) Tick(ctx context.Context, tick int64) (Frame, error) {
+	x.advance(tick)
 	var errs []error
 	x.mu.Lock()
 	loading, cancelling := x.loading, x.cancelling
@@ -288,13 +315,24 @@ func (x *World) Tick(ctx context.Context, tick int64) (Frame, error) {
 		}
 	}
 	for _, t := range loading {
+		key := loadKey(t.Caravan)
+		if !x.due(key, tick) {
+			x.mu.Lock()
+			x.loading = append(x.loading, t)
+			x.mu.Unlock()
+			continue
+		}
 		switch err := x.load(ctx, t); {
 		case err == nil:
+			delete(x.backoff, key)
 			x.place(t, tick)
 		case errors.Is(err, errCancelPending):
+			delete(x.backoff, key)
 			errs = append(errs, fmt.Errorf("cancel %s: %w", t.Caravan, err))
 		case errors.Is(err, domain.ErrInsufficientFunds):
+			delete(x.backoff, key)
 		default:
+			x.failed(key, tick)
 			errs = append(errs, fmt.Errorf("load %s: %w", t.Caravan, err))
 			x.mu.Lock()
 			x.loading = append(x.loading, t)
@@ -339,11 +377,18 @@ func (x *World) Tick(ctx context.Context, tick int64) (Frame, error) {
 
 	var retry []domain.Trip
 	for _, t := range arrivals {
+		key := unloadKey(t.Caravan)
+		if !x.due(key, tick) {
+			retry = append(retry, t)
+			continue
+		}
 		if err := x.unload(ctx, t); err != nil {
+			x.failed(key, tick)
 			errs = append(errs, fmt.Errorf("unload %s: %w", t.Caravan, err))
 			retry = append(retry, t)
 			continue
 		}
+		delete(x.backoff, key)
 		frame.Arrivals = append(frame.Arrivals, t)
 	}
 	if len(retry) > 0 {
@@ -378,4 +423,29 @@ func (x *World) Caravans() map[domain.ZoneID]int {
 		out[id] = len(z.trips)
 	}
 	return out
+}
+
+// maxRetryDelay caps the wait between retries of a failing load or unload.
+const maxRetryDelay = 5 * domain.TicksPerSecond
+
+// retryState is one failing load or unload: how often it failed in a row
+// and the first tick it may run again.
+type retryState struct {
+	attempts int
+	next     int64
+}
+
+// due reports whether the load or unload keyed by key may run at tick.
+func (x *World) due(key string, tick int64) bool {
+	r, ok := x.backoff[key]
+	return !ok || tick >= r.next
+}
+
+// failed records a failure at tick: the next try waits 1, 2, 4... ticks,
+// up to maxRetryDelay.
+func (x *World) failed(key string, tick int64) {
+	r := x.backoff[key]
+	r.attempts++
+	r.next = tick + min(int64(1)<<min(r.attempts-1, 30), maxRetryDelay)
+	x.backoff[key] = r
 }
