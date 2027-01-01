@@ -15,6 +15,9 @@ import (
 // Genesis is tick zero.
 var Genesis = time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 
+// warnEvery is the most often a failing tick is logged.
+const warnEvery = 30 * time.Second
+
 // Period is the length of one tick.
 const Period = time.Second / domain.TicksPerSecond
 
@@ -39,6 +42,8 @@ func Run(ctx context.Context, w World, pub Publisher, publishEvery int64, now fu
 	t := time.NewTicker(Period)
 	defer t.Stop()
 	last := int64(-1)
+	var lastWarn time.Time
+	suppressed := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -52,7 +57,16 @@ func Run(ctx context.Context, w World, pub Publisher, publishEvery int64, now fu
 		last = tick
 		f, err := w.Tick(ctx, tick)
 		if err != nil && ctx.Err() == nil {
-			log.Warn("world tick", "tick", tick, "err", err)
+			// A failure that persists would otherwise log 20 times a second.
+			if at := now(); at.Sub(lastWarn) >= warnEvery {
+				log.Warn("world tick", "tick", tick, "err", err, "suppressed", suppressed)
+				lastWarn, suppressed = at, 0
+			} else {
+				suppressed++
+			}
+		}
+		if err != nil && f.Zones == nil { // failed before building a frame
+			continue
 		}
 		if tick%publishEvery == 0 || len(f.Arrivals) > 0 {
 			pub.PublishFrame(ctx, f)
