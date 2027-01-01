@@ -30,6 +30,8 @@ const (
 	BandStrength = 3
 	// MaxEscorts caps escorts per caravan.
 	MaxEscorts = 5
+	// EscortFee is the coin (in cowries) paid per escort, once, at loading.
+	EscortFee = 25 * CowriesPerCoin
 )
 
 // Id prefixes keep band and caravan cargo accounts apart: a band id can
