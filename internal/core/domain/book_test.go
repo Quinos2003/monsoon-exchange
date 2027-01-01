@@ -247,7 +247,7 @@ func TestAcceptedLookup(t *testing.T) {
 // order ids byte-exact in every event log store.
 func TestClientOrderIDMustBeVisibleASCII(t *testing.T) {
 	for _, coid := range []string{
-		"", "a\x00b", "a\xffb", "a\xfeb", "a\u00a0b", "café", "a\u2028b", "a\tb", "a\x7fb",
+		"", " ", "a b", "a\x00b", "a\xffb", "a\xfeb", "a\u00a0b", "café", "a\u2028b", "a\tb", "a\x7fb",
 		strings.Repeat("x", MaxClientOrderIDLen+1),
 	} {
 		b := mustBook()
