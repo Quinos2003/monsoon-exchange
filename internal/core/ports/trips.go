@@ -10,6 +10,11 @@ import (
 // ErrUnknownTrip is returned for a caravan the store does not have.
 var ErrUnknownTrip = errors.New("unknown caravan")
 
+// ErrTripFinal is returned when moving an arrived or cancelled trip to a
+// different status. Setting a final trip to the status it already has
+// succeeds, so retries stay idempotent.
+var ErrTripFinal = errors.New("trip status is final")
+
 // TripStatus is where a trip is in its life.
 type TripStatus string
 
@@ -37,8 +42,11 @@ type TripStore interface {
 	// Create stores trip in TripLoading, assigning and returning a new
 	// caravan id (trip.Caravan is ignored). Ids are never reused.
 	Create(ctx context.Context, trip domain.Trip) (string, error)
-	// SetStatus moves a caravan to status.
+	// SetStatus moves a caravan to status. Arrived and cancelled are
+	// final: changing them returns ErrTripFinal. A caravan id that is not
+	// exactly one Create returned is ErrUnknownTrip.
 	SetStatus(ctx context.Context, caravan string, status TripStatus) error
-	// Active returns every trip still loading or travelling.
+	// Active returns every trip still loading or travelling, in creation
+	// order.
 	Active(ctx context.Context) ([]TripRecord, error)
 }
