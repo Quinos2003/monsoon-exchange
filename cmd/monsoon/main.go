@@ -333,11 +333,19 @@ type seasonalWorld struct {
 	}
 	gw        interface{ PublishRealm() }
 	announced int64 // start tick of the season last announced
+	nextTry   int64 // after a failed season tick, the next tick to try again
 }
 
 func (s *seasonalWorld) Tick(ctx context.Context, tick int64) (service.Frame, error) {
 	f, err := s.world.Tick(ctx, tick)
+	if tick < s.nextTry {
+		return f, err // a failing payout retries about once a second, not at 20 Hz
+	}
 	_, began, serr := s.guilds.SeasonTick(ctx, tick)
+	s.nextTry = 0
+	if serr != nil {
+		s.nextTry = tick + domain.TicksPerSecond
+	}
 	if _, start := domain.SeasonAt(tick); began && start != s.announced {
 		s.announced = start
 		s.gw.PublishRealm()

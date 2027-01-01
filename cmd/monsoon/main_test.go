@@ -850,11 +850,12 @@ type frameOnly struct{}
 
 func (frameOnly) Tick(context.Context, int64) (service.Frame, error) { return service.Frame{}, nil }
 
-// retryingSeasons reports a new season on every tick, as SeasonTick does
-// while a payout keeps failing.
-type retryingSeasons struct{}
+// retryingSeasons reports a new season on every call, as SeasonTick does
+// while a payout keeps failing, and counts the calls.
+type retryingSeasons struct{ calls *int }
 
-func (retryingSeasons) SeasonTick(_ context.Context, tick int64) (domain.Season, bool, error) {
+func (r retryingSeasons) SeasonTick(_ context.Context, tick int64) (domain.Season, bool, error) {
+	*r.calls++
 	season, _ := domain.SeasonAt(tick)
 	return season, true, errors.New("payout failed")
 }
@@ -866,13 +867,17 @@ func (r *realmCounter) PublishRealm() { r.n++ }
 // TestSeasonAnnouncedOnce: a payout being retried must not re-announce
 // the season to every client on every tick.
 func TestSeasonAnnouncedOnce(t *testing.T) {
-	realm := &realmCounter{}
-	s := &seasonalWorld{world: frameOnly{}, guilds: retryingSeasons{}, gw: realm, announced: -1}
-	for tick := int64(10); tick < 20; tick++ {
+	realm, calls := &realmCounter{}, 0
+	s := &seasonalWorld{world: frameOnly{}, guilds: retryingSeasons{&calls}, gw: realm, announced: -1}
+	for tick := int64(10); tick < 50; tick++ { // 2 s of failing ticks
 		_, _ = s.Tick(context.Background(), tick)
 	}
 	if realm.n != 1 {
 		t.Fatalf("season announced %d times in one season", realm.n)
+	}
+	// A failing payout is retried about once a second, not every tick.
+	if calls > 3 {
+		t.Fatalf("%d season ticks in 40 failing ticks", calls)
 	}
 	_, _ = s.Tick(context.Background(), domain.SeasonTicks+5)
 	if realm.n != 2 {
