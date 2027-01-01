@@ -17,8 +17,8 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -174,7 +174,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	gwCfg := cfg.gateway
 	gwCfg.OriginPatterns = cfg.origins
 	gw := ws.New(exchange, ledger, players, goods, gwCfg, log)
-	botList, err := newBots(ctx, gw.Market(), ledger, playerStore, goods)
+	botList, err := newBots(ctx, gw.Market(), ledger, playerStore, goods, log)
 	if err != nil {
 		closeFn()
 		return nil, err
@@ -194,44 +194,64 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	return &app{handler: mux, gateway: gw, exchange: exchange, ledger: ledger, bots: botList, close: closeFn}, nil
 }
 
+// botSecretHash is the stored hash of every bot: 32 zero bytes. No known
+// secret hashes to it, so nobody can log in as a bot, and it marks a name
+// as a bot's, so a restart can tell its own bots from players who took a
+// bot name first.
+var botSecretHash = make([]byte, 32)
+
 // newBots reserves the bot names in the player store (before the server
 // accepts anyone, so players cannot claim them), funds each bot once and
 // returns one market maker per good and two takers. They trade through the
-// gateway's publishing market so clients see their orders.
-func newBots(ctx context.Context, market ws.Market, ledger *service.Ledger, store ports.PlayerStore, goods []domain.Asset) ([]bots.Bot, error) {
+// gateway's publishing market so clients see their orders. A bot name that
+// a player already holds (say, registered before this version reserved
+// the names) is skipped with an error log: that player is never funded or
+// driven as a bot.
+func newBots(ctx context.Context, market ws.Market, ledger *service.Ledger, store ports.PlayerStore, goods []domain.Asset, log *slog.Logger) ([]bots.Bot, error) {
 	purse := service.Purse{domain.Coin: botCoins}
 	for _, g := range goods {
 		purse[g] = botGoods
 	}
-	fund := func(name string) error {
-		// The stored hash is random bytes: no secret maps to it, so nobody
-		// can log in as a bot. On restart the name is already ours.
-		hash := make([]byte, 32)
-		rand.Read(hash)
-		if err := store.Register(ctx, name, hash, math.MaxInt); err != nil && !errors.Is(err, ports.ErrPlayerExists) {
-			return fmt.Errorf("reserve bot %s: %w", name, err)
+	// fund reserves and funds name, reporting false if a player holds it.
+	fund := func(name string) (bool, error) {
+		err := store.Register(ctx, name, botSecretHash, math.MaxInt)
+		if errors.Is(err, ports.ErrPlayerExists) {
+			hash, _, herr := store.SecretHash(ctx, name)
+			if herr != nil {
+				return false, fmt.Errorf("check bot %s: %w", name, herr)
+			}
+			if !bytes.Equal(hash, botSecretHash) {
+				log.Error("bot name held by a player; bot not started", "bot", name)
+				return false, nil
+			}
+		} else if err != nil {
+			return false, fmt.Errorf("reserve bot %s: %w", name, err)
 		}
-		return service.MintPurse(ctx, ledger, Port, "bots:"+Port, "bots:"+name, name, purse)
+		return true, service.MintPurse(ctx, ledger, Port, "bots:"+Port, "bots:"+name, name, purse)
 	}
 	var out []bots.Bot
 	for i, g := range goods {
 		name := "mm-" + strings.ToLower(string(g))
-		if err := fund(name); err != nil {
+		if ok, err := fund(name); err != nil {
 			return nil, err
+		} else if ok {
+			out = append(out, bots.NewMarketMaker(market, name, g, bots.FairPrices[g], uint64(i+1)))
 		}
-		out = append(out, bots.NewMarketMaker(market, name, g, bots.FairPrices[g], uint64(i+1)))
 	}
 	for i := 1; i <= 2; i++ {
 		name := fmt.Sprintf("taker-%d", i)
-		if err := fund(name); err != nil {
+		if ok, err := fund(name); err != nil {
 			return nil, err
+		} else if ok {
+			out = append(out, bots.NewTaker(market, name, goods, uint64(100+i)))
 		}
-		out = append(out, bots.NewTaker(market, name, goods, uint64(100+i)))
 	}
 	return out, nil
 }
 
-// botCount is how many bots newBots creates.
+// botCount is how many bot names newBots reserves. The player cap adds it
+// because bots are rows in the player store; if it changes (a new good),
+// the cap for people on an existing database shifts by the difference.
 func botCount(goods []domain.Asset) int { return len(goods) + 2 }
 
 // reconcileEvery is how often the ledger is checked for drift.
@@ -283,8 +303,14 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	go reconcileLoop(ctx, a.ledger, reconcileEvery, log)
+	botsDone := make(chan struct{})
 	if cfg.bots {
-		go bots.Run(ctx, botInterval, log, a.bots...)
+		go func() {
+			defer close(botsDone)
+			bots.Run(ctx, botInterval, log, halted, a.bots...)
+		}()
+	} else {
+		close(botsDone)
 	}
 	log.Info("listening", "addr", cfg.addr, "port", Port, "postgres", cfg.databaseURL != "", "faucet", cfg.faucet)
 	select {
@@ -294,8 +320,27 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	// A bot step in flight settles in the ledger even after ctx ends; let
+	// it finish before the exchange and the database close under it.
+	if !waitBots(shutdown, botsDone) {
+		log.Warn("bots still stepping at shutdown")
+	}
 	if err := srv.Shutdown(shutdown); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+// halted reports errors that stop a bot for good.
+func halted(err error) bool { return errors.Is(err, service.ErrHalted) }
+
+// waitBots waits for the bot loop to return, or for ctx to end. It reports
+// whether the loop returned.
+func waitBots(ctx context.Context, done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
