@@ -178,7 +178,9 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 		poolClose()
 	}
 	for _, port := range coast.PortNames() {
-		x, err := service.Open(ctx, port, ledger, &memory.EventLog{}, epochs, goods)
+		x, err := openWhenFree(ctx, leaseWait, time.Sleep, func() (*service.Exchange, error) {
+			return service.Open(ctx, port, ledger, &memory.EventLog{}, epochs, goods)
+		})
 		if err != nil {
 			closeFn()
 			return nil, fmt.Errorf("open exchange %s: %w", port, err)
@@ -486,4 +488,23 @@ func enableRaids(world *service.World, bands ports.BandStore) error {
 		return fmt.Errorf("raid seed: %w", err)
 	}
 	return world.EnableRaids(bands, seed)
+}
+
+// leaseWait is how long boot waits for a port's lease held by a previous
+// process, for example one killed mid-shutdown whose database session has
+// not yet been noticed as dead.
+const leaseWait = time.Minute
+
+// openWhenFree retries open while the port is busy, every two seconds up
+// to wait, so a restart after a hard kill waits for the old lease instead
+// of exiting into a crash loop. Any other error returns at once.
+func openWhenFree(ctx context.Context, wait time.Duration, sleep func(time.Duration), open func() (*service.Exchange, error)) (*service.Exchange, error) {
+	const every = 2 * time.Second
+	for waited := time.Duration(0); ; waited += every {
+		x, err := open()
+		if !errors.Is(err, ports.ErrPortBusy) || waited >= wait || ctx.Err() != nil {
+			return x, err
+		}
+		sleep(every)
+	}
 }

@@ -394,9 +394,35 @@ func TestClientIPHeader(t *testing.T) {
 		t.Fatalf("header trusted without being configured: %s", ip)
 	}
 	g.cfg.ClientIPHeader = "Fly-Client-IP"
-	for header, want := range map[string]string{"203.0.113.7": "203.0.113.7", " 2001:db8::1 ": "2001:db8::1", "": "10.0.0.9", "not-an-ip": "10.0.0.9"} {
+	for header, want := range map[string]string{"203.0.113.7": "203.0.113.7", " 2001:db8::1 ": "2001:db8::", "": "10.0.0.9", "not-an-ip": "10.0.0.9"} {
 		if ip := g.clientIP(req(header)); ip != want {
 			t.Errorf("header %q: got %s, want %s", header, ip, want)
 		}
+	}
+}
+
+// TestIPv6SharesItsSlash64: one host can rotate through a whole /64, so
+// all of it is one hello bucket, on the header and peer-address paths.
+func TestIPv6SharesItsSlash64(t *testing.T) {
+	g, _ := newTestGateway(&fakeMarket{})
+	peer := func(addr string) string {
+		r := httptest.NewRequest("GET", "/ws", nil)
+		r.RemoteAddr = addr
+		return g.clientIP(r)
+	}
+	if a, b := peer("[2001:db8:1:2::1]:1"), peer("[2001:db8:1:2:ffff:ffff:ffff:ffff]:2"); a != b {
+		t.Fatalf("one /64 got two buckets: %s %s", a, b)
+	}
+	if a, b := peer("[2001:db8:1:2::1]:1"), peer("[2001:db8:1:3::1]:1"); a == b {
+		t.Fatal("different /64s shared a bucket")
+	}
+	if a, b := peer("198.51.100.1:1"), peer("198.51.100.2:1"); a == b {
+		t.Fatal("IPv4 addresses must stay distinct")
+	}
+	g.cfg.ClientIPHeader = "Fly-Client-IP"
+	r := httptest.NewRequest("GET", "/ws", nil)
+	r.Header.Set("Fly-Client-IP", "2001:db8:1:2::abcd")
+	if got := g.clientIP(r); got != peer("[2001:db8:1:2::1]:1") {
+		t.Fatalf("header path not masked: %s", got)
 	}
 }

@@ -598,14 +598,26 @@ func (b *bucket) take(now time.Time) bool {
 	return true
 }
 
-// clientIP is the IP hellos are rate-limited by: the trusted proxy header
-// when configured and holding a valid IP, else the TCP peer address.
+// clientIP is the key hellos are rate-limited by: the trusted proxy header
+// when configured and holding a valid IP, else the TCP peer address. IPv6
+// addresses are reduced to their /64, since one host can hold a whole /64
+// and would otherwise get 2^64 buckets.
 func (g *Gateway) clientIP(r *http.Request) string {
 	if h := g.cfg.ClientIPHeader; h != "" {
-		if v := strings.TrimSpace(r.Header.Get(h)); net.ParseIP(v) != nil {
-			return v
+		if ip := net.ParseIP(strings.TrimSpace(r.Header.Get(h))); ip != nil {
+			return bucketKey(ip)
 		}
 	}
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
-	return ip
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if ip := net.ParseIP(host); ip != nil {
+		return bucketKey(ip)
+	}
+	return host
+}
+
+func bucketKey(ip net.IP) string {
+	if ip.To4() != nil {
+		return ip.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String()
 }

@@ -893,3 +893,32 @@ func TestSeasonAnnouncedOnce(t *testing.T) {
 		t.Fatalf("next season not announced: %d", realm.n)
 	}
 }
+
+// TestOpenWhenFreeWaitsForALeftoverLease: a port still leased by a killed
+// process is retried until free, gives up after the wait, and any other
+// error is returned at once.
+func TestOpenWhenFreeWaitsForALeftoverLease(t *testing.T) {
+	ctx := context.Background()
+	var slept time.Duration
+	sleep := func(d time.Duration) { slept += d }
+	busy := 2
+	x, err := openWhenFree(ctx, time.Minute, sleep, func() (*service.Exchange, error) {
+		if busy > 0 {
+			busy--
+			return nil, ports.ErrPortBusy
+		}
+		return &service.Exchange{}, nil
+	})
+	if err != nil || x == nil || slept != 4*time.Second {
+		t.Fatalf("got %v %v after %s", x, err, slept)
+	}
+	slept = 0
+	if _, err := openWhenFree(ctx, 10*time.Second, sleep, func() (*service.Exchange, error) { return nil, ports.ErrPortBusy }); !errors.Is(err, ports.ErrPortBusy) || slept != 10*time.Second {
+		t.Fatalf("busy forever: %v after %s", err, slept)
+	}
+	slept = 0
+	boom := errors.New("db down")
+	if _, err := openWhenFree(ctx, time.Minute, sleep, func() (*service.Exchange, error) { return nil, boom }); !errors.Is(err, boom) || slept != 0 {
+		t.Fatalf("other error: %v after %s", err, slept)
+	}
+}
