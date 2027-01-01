@@ -113,9 +113,12 @@ func (g *Guilds) TaxBps(port string) int64 {
 // Claim has player stake coin, from their account at port, to take port
 // for their guild. A free port needs domain.MinClaimStake; a held one
 // needs the holder's MinChallenge. The stake is spent. Its ledger key
-// names the port and the stake it displaces, so retrying a claim never
-// pays twice, and the control record changes only if nobody claimed in
-// between. The new holder keeps the old tax rate until it sets its own.
+// names the port, the stake it displaces, the guild, the player and the
+// amount, so retrying the same claim never pays twice, and the control
+// record changes only if nobody claimed in between. The new holder keeps
+// the old tax rate until it sets its own, and takes the port's till: tax
+// collected since the last payout, at any rate, is paid to whoever holds
+// the port when the season turns.
 func (g *Guilds) Claim(ctx context.Context, player, port string, stake int64) (domain.Control, error) {
 	if _, ok := g.world.Port(port); !ok {
 		return domain.Control{}, fmt.Errorf("%w: %s", ErrUnknownPort, port)
@@ -144,7 +147,10 @@ func (g *Guilds) Claim(ctx context.Context, player, port string, stake int64) (d
 	if err := next.Validate(); err != nil {
 		return domain.Control{}, err
 	}
-	key := "stake:" + port + ":" + strconv.FormatInt(cur.Stake, 10) + ":" + guild
+	// The key holds everything the entry does, so an identical retry
+	// replays, and a different one (another member, another amount) is a
+	// new stake the player chose rather than a key stuck forever.
+	key := "stake:" + port + ":" + strconv.FormatInt(cur.Stake, 10) + ":" + guild + ":" + player + ":" + strconv.FormatInt(stake, 10)
 	e, err := domain.StakeEntry(key, port, player, stake)
 	if err == nil {
 		_, err = g.ledger.Post(ctx, GuildActor, e)
@@ -185,13 +191,17 @@ func (g *Guilds) SetTax(ctx context.Context, player, port string, bps int64) (do
 
 // SeasonTick pays each held port's collected tax to its guild when a new
 // season starts. It returns the season and whether it just began. The
-// payout key names the season, so a payout is made at most once per port
-// per season, even across restarts.
+// payout key names the port and season, so each port is paid at most once
+// per season, even across restarts. The season counts as paid only when
+// every port's payout succeeded; until then each tick retries, and ports
+// already paid replay or conflict harmlessly. After a restart the first
+// tick runs a payout for the current season: a port that had nothing to
+// pay at the boundary is paid then, early, and one already paid waits for
+// the next season for tax collected since.
 func (g *Guilds) SeasonTick(ctx context.Context, tick int64) (domain.Season, bool, error) {
 	season, start := domain.SeasonAt(tick)
 	g.mu.Lock()
 	changed := start != g.season
-	g.season = start
 	controls := make([]domain.Control, 0, len(g.controls))
 	for _, c := range g.controls {
 		controls = append(controls, c)
@@ -222,5 +232,11 @@ func (g *Guilds) SeasonTick(ctx context.Context, tick int64) (domain.Season, boo
 			errs = append(errs, fmt.Errorf("payout %s: %w", c.Port, err))
 		}
 	}
-	return season, true, errors.Join(errs...)
+	if len(errs) > 0 {
+		return season, true, errors.Join(errs...)
+	}
+	g.mu.Lock()
+	g.season = start
+	g.mu.Unlock()
+	return season, true, nil
 }

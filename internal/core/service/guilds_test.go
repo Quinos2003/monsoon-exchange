@@ -281,3 +281,55 @@ func TestTaxReadsDoNotWaitOnClaims(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestClaimRetryWithDifferentStakeOrMember: after a store failure leaves a
+// stake paid but control unset, a retry by a teammate or with a different
+// amount is not stuck on the first attempt's key; it is a new stake.
+func TestClaimRetryWithDifferentStakeOrMember(t *testing.T) {
+	ctx := context.Background()
+	g, l, s := newTestGuilds(t)
+	if err := g.Create(ctx, "tide", "asha"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Join(ctx, "tide", "meera"); err != nil {
+		t.Fatal(err)
+	}
+	s.failSet = errors.New("disk on fire")
+	if _, err := g.Claim(ctx, "asha", "kaveri", domain.MinClaimStake); err == nil {
+		t.Fatal("store failure hidden")
+	}
+	c, err := g.Claim(ctx, "meera", "kaveri", domain.MinClaimStake+100)
+	if err != nil || c.Guild != "tide" || c.Stake != domain.MinClaimStake+100 {
+		t.Fatalf("teammate's claim after a failure: %+v %v", c, err)
+	}
+	if got := bal(l, domain.StakeSink, domain.Coin); got != 2*domain.MinClaimStake+100 {
+		t.Fatalf("stakes %d: want both attempts spent", got)
+	}
+}
+
+// TestSeasonPayoutRetriedUntilPaid: a payout that fails at the boundary is
+// retried on later ticks of the same season, not a season later.
+func TestSeasonPayoutRetriedUntilPaid(t *testing.T) {
+	ctx := context.Background()
+	g, l, _ := newTestGuilds(t)
+	if err := g.Create(ctx, "tide", "asha"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Claim(ctx, "asha", "kaveri", domain.MinClaimStake); err != nil {
+		t.Fatal(err)
+	}
+	l.bal[domain.BalanceKey{Account: domain.TaxSink("kaveri"), Asset: domain.Coin}] = 300
+	l.retryable = 1
+	if _, began, err := g.SeasonTick(ctx, 10); !began || err == nil {
+		t.Fatalf("failed payout not reported: %v %v", began, err)
+	}
+	if _, began, err := g.SeasonTick(ctx, 11); !began || err != nil {
+		t.Fatalf("payout not retried in the same season: %v %v", began, err)
+	}
+	if bal(l, domain.GuildAccount("tide"), domain.Coin) != 300 {
+		t.Fatal("not paid")
+	}
+	if _, began, _ := g.SeasonTick(ctx, 12); began {
+		t.Fatal("season still open after a full payout")
+	}
+}
