@@ -73,7 +73,9 @@ type MarketMaker struct {
 	Every int
 	Phase int
 	// Factor, if set, scales quotes by a percentage (the season's price
-	// shift) around the drifting fair price, rounding down.
+	// shift) around the drifting fair price, rounding down. With Every > 1
+	// resting quotes keep the old season's prices for up to Every-1 steps
+	// after a season turns.
 	Factor  func() int64
 	steps   int
 	market  Market
