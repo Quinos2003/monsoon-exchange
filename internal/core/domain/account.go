@@ -16,6 +16,8 @@ const (
 	// KindCargo is what one of a player's caravans carries. It belongs to no
 	// port: it moves with the caravan.
 	KindCargo AccountKind = "cargo"
+	// KindGuild is a guild's treasury. It belongs to no port.
+	KindGuild AccountKind = "guild"
 	// KindSystem is a game-owned account (mint, sinks). Only system
 	// accounts may carry a negative balance.
 	KindSystem AccountKind = "system"
@@ -26,6 +28,7 @@ const (
 //	player:<port>:<name>
 //	hold:<port>:<name>
 //	cargo:<name>:<caravan>
+//	guild:<guild>
 //	system:<name>
 type AccountID string
 
@@ -43,6 +46,15 @@ func HoldAccount(port, player string) AccountID {
 func CargoAccount(player, caravan string) AccountID {
 	return AccountID("cargo:" + player + ":" + caravan)
 }
+
+// GuildAccount returns a guild's treasury.
+func GuildAccount(guild string) AccountID { return AccountID("guild:" + guild) }
+
+// TaxSink returns the system account a port's trade tax collects in.
+func TaxSink(port string) AccountID { return SystemAccount("tax-" + port) }
+
+// StakeSink is where guilds' port claim stakes go.
+var StakeSink = SystemAccount("stakes")
 
 // SystemAccount returns a game-owned account.
 func SystemAccount(name string) AccountID {
@@ -70,7 +82,7 @@ func ParseAccount(id AccountID) (Account, error) {
 	want := 3
 	switch AccountKind(parts[0]) {
 	case KindPlayer, KindHold, KindCargo:
-	case KindSystem:
+	case KindSystem, KindGuild:
 		want = 2
 	default:
 		return Account{}, fmt.Errorf("%w: %q has unknown kind", ErrInvalidAccount, string(id))
@@ -84,7 +96,7 @@ func ParseAccount(id AccountID) (Account, error) {
 		}
 	}
 	if want == 2 {
-		return Account{Kind: KindSystem, Owner: parts[1]}, nil
+		return Account{Kind: AccountKind(parts[0]), Owner: parts[1]}, nil
 	}
 	if AccountKind(parts[0]) == KindCargo {
 		if parts[1] == ReservedPlayer {
@@ -122,7 +134,7 @@ func (id AccountID) Port() string {
 // Owner returns the player of a player, hold or cargo account, or ""
 // otherwise.
 func (id AccountID) Owner() string {
-	if a, _ := ParseAccount(id); a.Kind != KindSystem {
+	if a, _ := ParseAccount(id); a.Kind != KindSystem && a.Kind != KindGuild {
 		return a.Owner
 	}
 	return ""
