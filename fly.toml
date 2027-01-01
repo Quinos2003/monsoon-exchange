@@ -2,6 +2,10 @@
 # `fly launch --no-deploy` and setting secrets (see README, Deploy).
 app = "monsoon-exchange"
 primary_region = "bom"
+# Shutdown drains HTTP (up to 5 s), closes sessions, waits for the loops and
+# releases each port's lease; Fly's default 5 s would SIGKILL mid-way and
+# leave the lease held until Neon notices the dead session.
+kill_timeout = "20s"
 
 [build]
   dockerfile = "Dockerfile"

@@ -131,8 +131,8 @@ fly deploy
 | `DATABASE_URL` | Fly secret | Neon direct connection string. Never commit it; locally it lives in the gitignored `.env`. |
 | `MONSOON_ADDR` | fly.toml | `0.0.0.0:8080` (Fly's proxy terminates TLS) |
 | `MONSOON_ORIGINS` | fly.toml | Pages host(s), e.g. `monsoon-exchange.pages.dev`; never `*` |
-| `MONSOON_FAUCET` | fly.toml | `0` (off). `1` gives each new player a starting purse; keep it off in public until the caravan and frame caps in #20 exist |
-| `MONSOON_CLIENT_IP_HEADER` | fly.toml | `Fly-Client-IP`, so hello limits are per player rather than shared through Fly's proxy; leave unset when no trusted proxy sets the header |
+| `MONSOON_FAUCET` | fly.toml | `0` (off). `1` gives each new player a starting purse; keep it off in public until the caravan and frame caps in #20 exist. With it off a new player starts with nothing, so a public launch needs another way to fund players first (tracked in #20) |
+| `MONSOON_CLIENT_IP_HEADER` | fly.toml | `Fly-Client-IP`, so hello limits are per player rather than shared through Fly's proxy. Safe only because the machine is reachable solely through Fly's proxy, which overwrites the header; leave unset when no such proxy sets it |
 | `MONSOON_MAX_PLAYERS` | fly.toml | registration cap |
 | `MONSOON_BOTS` | fly.toml | `off` to stop the liquidity bots |
 | `VITE_WS_URL` | Pages build | the server's `wss://` URL |
