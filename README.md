@@ -109,6 +109,14 @@ MONSOON_FAUCET=1 go run ./cmd/monsoon   # in-memory server on 127.0.0.1:8080
 cd client && npm install && npm run dev
 ```
 
+Client notes:
+
+- `npm test` runs the coin parsing tests (Node's built-in runner); `npm run build` type-checks and bundles.
+- `?player=name` logs straight in, in dev builds only.
+- Built for a separate origin (Cloudflare Pages): set `VITE_WS_URL` (e.g. `wss://api.example.com/ws`) at build time and add the page's host to the server's `MONSOON_ORIGINS`. Without `VITE_WS_URL` the client uses `/ws` on its own host, which only works behind the Vite dev or preview proxy.
+- The player's secret is kept in `localStorage` in clear text, so any script running on the page can read it. The page loads no third-party scripts.
+- Known limits: open orders and the trade tape live only in the tab. After a reload the client cannot list or cancel orders still resting on the server, whose funds stay held until a server snapshot message exists. A dropped connection needs a reload; there is no reconnect.
+
 Postgres integration tests use a throwaway container bound to `127.0.0.1`:
 
 ```
