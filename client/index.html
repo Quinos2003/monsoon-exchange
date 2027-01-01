@@ -33,6 +33,7 @@
       </aside>
       <main>
         <div id="stage"></div>
+        <div id="map" class="panel"><span id="caravan-count"></span></div>
         <div id="tape" class="panel"></div>
       </main>
       <aside class="panel">
@@ -54,6 +55,14 @@
         <p id="order-msg"></p>
         <h3>Open orders</h3>
         <ul id="orders"></ul>
+        <h3>Caravan</h3>
+        <form id="dispatch-form">
+          <p>From <span id="dispatch-from"></span> to <select id="dispatch-to"></select></p>
+          <label>Good <select id="dispatch-good"></select></label>
+          <label>Quantity <input id="dispatch-qty" inputmode="numeric" value="10" /></label>
+          <button>Dispatch</button>
+        </form>
+        <p id="dispatch-msg"></p>
       </aside>
     </div>
     <script type="module" src="/src/main.ts"></script>
