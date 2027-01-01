@@ -339,10 +339,14 @@ func (g *Gateway) hello(ctx context.Context, c *client, in Inbound) {
 		welcome.Secret = base64.RawURLEncoding.EncodeToString(secret)
 	} else {
 		secret, err := base64.RawURLEncoding.DecodeString(in.Secret)
-		if err == nil {
-			err = g.auth.Verify(ctx, in.Player, secret)
+		if err != nil || len(secret) != secretBytes {
+			// A malformed secret gets the same answer as a wrong one. The
+			// value is never logged.
+			g.log.Warn("malformed secret", "player", in.Player, "ip", c.ip)
+			g.fail(c, in.ReqID, CodeBadCredentials, nil)
+			return
 		}
-		if err != nil {
+		if err := g.auth.Verify(ctx, in.Player, secret); err != nil {
 			code := errorCode(err)
 			if code != CodeInternal {
 				code = CodeBadCredentials

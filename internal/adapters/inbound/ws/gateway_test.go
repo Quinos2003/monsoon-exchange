@@ -298,3 +298,34 @@ func TestSlowClientIsDropped(t *testing.T) {
 	}
 	g.enqueue(c, Error{Type: TypeError}) // must not panic on the closed queue
 }
+
+// TestMalformedSecretIsBadCredentials checks a non-base64 or wrong-length
+// secret gets the same answer as a wrong one, logged at WARN without the value.
+func TestMalformedSecretIsBadCredentials(t *testing.T) {
+	long := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, secretBytes+1))
+	for name, secret := range map[string]string{
+		"not base64":   "!!not*base64!!",
+		"too short":    "AAAA",
+		"too long":     long,
+		"padded input": base64.URLEncoding.EncodeToString(bytes.Repeat([]byte{1}, secretBytes)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, _ := newTestGateway(&fakeMarket{})
+			var logs bytes.Buffer
+			g.log = slog.New(slog.NewTextHandler(&logs, nil))
+			register(t, g, "asha")
+			c := newClient(g, "10.0.0.1")
+			g.handle(context.Background(), c, Inbound{Type: "hello", Player: "asha", Secret: secret})
+			if e := lastError(t, c); e.Code != CodeBadCredentials {
+				t.Fatalf("got %+v", e)
+			}
+			out := logs.String()
+			if !strings.Contains(out, "level=WARN") || strings.Contains(out, "level=ERROR") {
+				t.Fatalf("want WARN only, got %q", out)
+			}
+			if strings.Contains(out, secret) {
+				t.Fatalf("secret leaked into logs: %q", out)
+			}
+		})
+	}
+}
