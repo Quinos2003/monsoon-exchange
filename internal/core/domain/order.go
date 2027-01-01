@@ -71,12 +71,30 @@ const (
 	RejectFunds = "insufficient-funds"
 )
 
+// MaxClientOrderIDLen is the longest client order id accepted, in bytes.
+const MaxClientOrderIDLen = 64
+
+// ValidClientOrderID reports whether s is 1 to MaxClientOrderIDLen visible
+// ASCII characters (0x21-0x7E). Anything else (control bytes, invalid UTF-8,
+// non-ASCII) would not survive every event log store byte for byte.
+func ValidClientOrderID(s string) bool {
+	if s == "" || len(s) > MaxClientOrderIDLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 // Check returns the reject code for an invalid command, or "".
 func (p PlaceOrder) Check() string {
 	switch {
 	case !ValidName(p.Player):
 		return RejectPlayer
-	case p.ClientOrderID == "" || len(p.ClientOrderID) > 64:
+	case !ValidClientOrderID(p.ClientOrderID):
 		return RejectClientOrderID
 	case p.Side != Buy && p.Side != Sell:
 		return RejectSide
@@ -126,7 +144,7 @@ func (p PlaceOrder) rejection(code string) Event {
 	if ValidName(p.Player) {
 		e.Player = p.Player
 	}
-	if p.ClientOrderID != "" && len(p.ClientOrderID) <= 64 {
+	if ValidClientOrderID(p.ClientOrderID) {
 		e.ClientOrderID = p.ClientOrderID
 	}
 	return e

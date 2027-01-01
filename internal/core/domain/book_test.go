@@ -242,3 +242,37 @@ func TestAcceptedLookup(t *testing.T) {
 		t.Fatalf("got %+v", e)
 	}
 }
+
+// TestClientOrderIDMustBeVisibleASCII pins the predicate that keeps client
+// order ids byte-exact in every event log store.
+func TestClientOrderIDMustBeVisibleASCII(t *testing.T) {
+	for _, coid := range []string{
+		"", "a\x00b", "a\xffb", "a\xfeb", "a\u00a0b", "café", "a\u2028b", "a\tb", "a\x7fb",
+		strings.Repeat("x", MaxClientOrderIDLen+1),
+	} {
+		b := mustBook()
+		evs := b.Place(lim("a", coid, Buy, 1, 1))
+		wantKinds(t, evs, EvRejected)
+		if evs[0].Reason != RejectClientOrderID || evs[0].ClientOrderID != "" {
+			t.Fatalf("%q: got %+v", coid, evs[0])
+		}
+	}
+	for _, coid := range []string{"c1", `\u0000`, "!~", strings.Repeat("x", MaxClientOrderIDLen)} {
+		b := mustBook()
+		evs := b.Place(lim("a", coid, Buy, 1, 1))
+		if evs[0].Kind != EvAccepted || evs[0].ClientOrderID != coid {
+			t.Fatalf("%q: got %+v", coid, evs[0])
+		}
+	}
+}
+
+// TestRejectionEchoesOnlyValidClientOrderID covers rejections decided
+// outside the engine, which echo the id through Rejection.
+func TestRejectionEchoesOnlyValidClientOrderID(t *testing.T) {
+	if e := (PlaceOrder{ClientOrderID: "a\x00b"}).Rejection(RejectFunds); e.ClientOrderID != "" {
+		t.Fatalf("echoed %q", e.ClientOrderID)
+	}
+	if e := (PlaceOrder{ClientOrderID: "ok"}).Rejection(RejectFunds); e.ClientOrderID != "ok" {
+		t.Fatalf("dropped valid id: %q", e.ClientOrderID)
+	}
+}
