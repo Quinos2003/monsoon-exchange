@@ -1,0 +1,381 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"sort"
+	"sync"
+
+	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
+	"github.com/Quinos2003/monsoon-exchange/internal/core/ports"
+)
+
+// Caravan speeds in metres per tick: about 160 m/s on roads and 280 m/s at
+// sea in game time, so the longest coast route takes a few minutes.
+const (
+	RoadSpeed = 8
+	SeaSpeed  = 14
+)
+
+// WorldActor scopes the world's ledger entries.
+const WorldActor = "world"
+
+// ErrUnknownPort is returned for a port not on the map.
+var ErrUnknownPort = errors.New("unknown port")
+
+// ErrLoadPending is returned by Dispatch, next to the stored trip, when the
+// trip's outcome is not settled yet: the load failed transiently and is
+// retried every tick, or the load was refused but marking the trip
+// cancelled failed and that is retried instead. In the first case the
+// caravan may still depart; in the second it will be cancelled once the
+// store recovers (unless the server restarts first, see Restore). Either
+// way callers must not retry Dispatch on this error, or the goods can ship
+// twice; use the returned trip's Caravan to follow it.
+var ErrLoadPending = errors.New("caravan load pending")
+
+// CaravanView is a caravan as clients see it.
+type CaravanView struct {
+	Caravan   string
+	Owner     string
+	From, To  string
+	Pos       domain.Point
+	Travelled int64
+	Length    int64
+}
+
+// Frame is the result of one tick: every zone's caravans and the trips
+// that finished this tick.
+type Frame struct {
+	Tick     int64
+	Zones    map[domain.ZoneID][]CaravanView
+	Arrivals []domain.Trip
+}
+
+// zone is one zone server's state: the caravans currently inside it. Each
+// zone steps on its own goroutine; caravans that leave are handed to their
+// new zone after every zone has stepped.
+type zone struct {
+	id    domain.ZoneID
+	trips map[string]domain.Trip
+}
+
+// step advances the zone to tick and reports caravans that left it and
+// caravans that arrived. It reads only its own state, so zones step in
+// parallel.
+func (z *zone) step(w domain.World, tick int64) (views []CaravanView, out, arrived []domain.Trip) {
+	ids := make([]string, 0, len(z.trips))
+	for id := range z.trips {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		t := z.trips[id]
+		if t.Arrived(tick) {
+			delete(z.trips, id)
+			arrived = append(arrived, t)
+			continue
+		}
+		pos := t.Position(tick)
+		if w.ZoneOf(pos) != z.id {
+			delete(z.trips, id)
+			out = append(out, t)
+			continue
+		}
+		views = append(views, view(t, tick))
+	}
+	return views, out, arrived
+}
+
+func view(t domain.Trip, tick int64) CaravanView {
+	return CaravanView{Caravan: t.Caravan, Owner: t.Owner, From: t.Route.From, To: t.Route.To,
+		Pos: t.Position(tick), Travelled: t.Travelled(tick), Length: t.Route.Path.Length()}
+}
+
+// World runs caravans across the map's zones. Movement is authoritative
+// here and deterministic (domain.Trip); the ledger moves the cargo: a load
+// entry when a caravan departs and an unload entry at its destination,
+// both idempotent per caravan.
+type World struct {
+	world  domain.World
+	ledger ports.Ledger
+	store  ports.TripStore
+
+	mu         sync.Mutex
+	zones      map[domain.ZoneID]*zone
+	pending    []domain.Trip // arrived, unload not yet posted
+	loading    []domain.Trip // load failed for a reason other than funds
+	cancelling []string      // load refused, TripCancelled not yet stored
+}
+
+// NewWorld validates w and returns an empty world. Call Restore before the
+// first Tick to resume stored trips.
+func NewWorld(w domain.World, ledger ports.Ledger, store ports.TripStore) (*World, error) {
+	if err := w.Validate(); err != nil {
+		return nil, err
+	}
+	x := &World{world: w, ledger: ledger, store: store, zones: map[domain.ZoneID]*zone{}}
+	for _, id := range w.Zones() {
+		x.zones[id] = &zone{id: id, trips: map[string]domain.Trip{}}
+	}
+	return x, nil
+}
+
+// Map returns the static world.
+func (x *World) Map() domain.World { return x.world }
+
+func loadKey(caravan string) string   { return "load:" + caravan }
+func unloadKey(caravan string) string { return "unload:" + caravan }
+
+// Dispatch sends owner's cargo from one port to another, departing at
+// tick. The trip is stored first, then the cargo is loaded; if the owner
+// lacks the goods the trip is cancelled and the ledger error returned. If
+// the load fails any other way (the entry may or may not have committed),
+// Dispatch returns the stored trip and an error matching ErrLoadPending,
+// and the load is retried every tick until it settles, so cargo is never
+// stranded in a caravan nobody moves. Do not retry Dispatch on
+// ErrLoadPending.
+func (x *World) Dispatch(ctx context.Context, tick int64, owner, from, to string, cargo map[domain.Asset]int64) (domain.Trip, error) {
+	if _, ok := x.world.Port(from); !ok {
+		return domain.Trip{}, fmt.Errorf("%w: %s", ErrUnknownPort, from)
+	}
+	if _, ok := x.world.Port(to); !ok {
+		return domain.Trip{}, fmt.Errorf("%w: %s", ErrUnknownPort, to)
+	}
+	route, err := x.world.RouteBetween(from, to)
+	if err != nil {
+		return domain.Trip{}, err
+	}
+	speed := int64(RoadSpeed)
+	if route.Sea {
+		speed = SeaSpeed
+	}
+	trip := domain.Trip{Caravan: "pending", Owner: owner, Route: route, Depart: tick, Speed: speed, Cargo: maps.Clone(cargo)}
+	if err := trip.Validate(); err != nil {
+		return domain.Trip{}, err
+	}
+	if trip.Caravan, err = x.store.Create(ctx, trip); err != nil {
+		return domain.Trip{}, err
+	}
+	switch err := x.load(ctx, trip); {
+	case err == nil:
+	case errors.Is(err, errCancelPending):
+		return trip, fmt.Errorf("%w: %w", ErrLoadPending, err)
+	case errors.Is(err, domain.ErrInsufficientFunds):
+		return domain.Trip{}, err
+	default:
+		x.mu.Lock()
+		x.loading = append(x.loading, trip)
+		x.mu.Unlock()
+		return trip, fmt.Errorf("%w: %w", ErrLoadPending, err)
+	}
+	x.place(trip, trip.Depart)
+	return trip, nil
+}
+
+// place puts a loaded trip where it is at tick: in its zone, or in the
+// arrival queue if it is already there.
+func (x *World) place(t domain.Trip, tick int64) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if t.Arrived(tick) {
+		x.pending = append(x.pending, t)
+		return
+	}
+	x.zones[x.world.ZoneOf(t.Position(tick))].trips[t.Caravan] = t
+}
+
+// load posts the load entry for a stored trip and records the outcome.
+// Retrying it is safe: the entry is keyed by caravan.
+func (x *World) load(ctx context.Context, t domain.Trip) error {
+	e, err := domain.CargoEntry(loadKey(t.Caravan), domain.EntryLoad, t.Route.From, t.Owner, t.Caravan, t.Cargo)
+	if err == nil {
+		_, err = x.ledger.Post(ctx, WorldActor, e)
+	}
+	if err != nil {
+		if errors.Is(err, domain.ErrInsufficientFunds) {
+			if serr := x.store.SetStatus(context.WithoutCancel(ctx), t.Caravan, ports.TripCancelled); serr != nil {
+				// Retry only the cancel: retrying the load could start
+				// the trip after the owner was told it was refused.
+				x.mu.Lock()
+				x.cancelling = append(x.cancelling, t.Caravan)
+				x.mu.Unlock()
+				return fmt.Errorf("%w: %w: %w", errCancelPending, err, serr)
+			}
+		}
+		return err
+	}
+	return x.store.SetStatus(ctx, t.Caravan, ports.TripTravelling)
+}
+
+// errCancelPending marks a refused load whose TripCancelled write failed
+// and was queued for retry.
+var errCancelPending = errors.New("cancel pending")
+
+// checkStored rejects a stored trip the world cannot run: one that fails
+// domain validation (a zero speed would divide by zero) or whose ports are
+// not on this map.
+func (x *World) checkStored(t domain.Trip) error {
+	if err := t.Validate(); err != nil {
+		return err
+	}
+	for _, p := range []string{t.Route.From, t.Route.To} {
+		if _, ok := x.world.Port(p); !ok {
+			return fmt.Errorf("%w: %s", ErrUnknownPort, p)
+		}
+	}
+	return nil
+}
+
+// Restore resumes every stored trip: loads interrupted by a crash are
+// retried, and travelling caravans rejoin the zone they are in at tick
+// (or the arrival queue if they got there while the server was down).
+// One bad record never stops the rest: a stored trip that fails checkStored
+// is skipped and left as stored for an operator, a load that fails
+// transiently is queued for retry like Dispatch's, and every problem is
+// returned joined. Known limit: cancels queued by a refused load live only
+// in memory, so after a crash Restore retries that trip's load, which can
+// start it if the owner now holds the goods. The ledger stays consistent.
+func (x *World) Restore(ctx context.Context, tick int64) error {
+	recs, err := x.store.Active(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, r := range recs {
+		if err := x.checkStored(r.Trip); err != nil {
+			errs = append(errs, fmt.Errorf("skip stored trip %s: %w", r.Trip.Caravan, err))
+			continue
+		}
+		if r.Status == ports.TripLoading {
+			switch err := x.load(ctx, r.Trip); {
+			case err == nil:
+			case errors.Is(err, errCancelPending):
+				errs = append(errs, fmt.Errorf("cancel %s: %w", r.Trip.Caravan, err))
+				continue
+			case errors.Is(err, domain.ErrInsufficientFunds):
+				continue
+			default:
+				errs = append(errs, fmt.Errorf("resume load of %s: %w", r.Trip.Caravan, err))
+				x.mu.Lock()
+				x.loading = append(x.loading, r.Trip)
+				x.mu.Unlock()
+				continue
+			}
+		}
+		x.place(r.Trip, tick)
+	}
+	return errors.Join(errs...)
+}
+
+// Tick advances every zone to tick in parallel, hands caravans that
+// crossed a zone edge to their new zone, and unloads arrivals. Arrivals
+// whose unload fails stay queued and are retried next tick; the error is
+// returned so the caller can log it.
+func (x *World) Tick(ctx context.Context, tick int64) (Frame, error) {
+	var errs []error
+	x.mu.Lock()
+	loading, cancelling := x.loading, x.cancelling
+	x.loading, x.cancelling = nil, nil
+	x.mu.Unlock()
+	for _, id := range cancelling {
+		if err := x.store.SetStatus(ctx, id, ports.TripCancelled); err != nil {
+			errs = append(errs, fmt.Errorf("cancel %s: %w", id, err))
+			x.mu.Lock()
+			x.cancelling = append(x.cancelling, id)
+			x.mu.Unlock()
+		}
+	}
+	for _, t := range loading {
+		switch err := x.load(ctx, t); {
+		case err == nil:
+			x.place(t, tick)
+		case errors.Is(err, errCancelPending):
+			errs = append(errs, fmt.Errorf("cancel %s: %w", t.Caravan, err))
+		case errors.Is(err, domain.ErrInsufficientFunds):
+		default:
+			errs = append(errs, fmt.Errorf("load %s: %w", t.Caravan, err))
+			x.mu.Lock()
+			x.loading = append(x.loading, t)
+			x.mu.Unlock()
+		}
+	}
+
+	x.mu.Lock()
+	ids := x.world.Zones()
+	type result struct {
+		views        []CaravanView
+		out, arrived []domain.Trip
+	}
+	results := make([]result, len(ids))
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Go(func() {
+			r := &results[i]
+			r.views, r.out, r.arrived = x.zones[id].step(x.world, tick)
+		})
+	}
+	wg.Wait()
+	frame := Frame{Tick: tick, Zones: map[domain.ZoneID][]CaravanView{}}
+	for i, id := range ids {
+		frame.Zones[id] = results[i].views
+	}
+	// Handoff, in zone order so the result never depends on scheduling.
+	for _, r := range results {
+		for _, t := range r.out {
+			to := x.world.ZoneOf(t.Position(tick))
+			x.zones[to].trips[t.Caravan] = t
+			frame.Zones[to] = append(frame.Zones[to], view(t, tick))
+		}
+		x.pending = append(x.pending, r.arrived...)
+	}
+	for id := range frame.Zones {
+		sortViews(frame.Zones[id])
+	}
+	arrivals := x.pending
+	x.pending = nil
+	x.mu.Unlock()
+
+	var retry []domain.Trip
+	for _, t := range arrivals {
+		if err := x.unload(ctx, t); err != nil {
+			errs = append(errs, fmt.Errorf("unload %s: %w", t.Caravan, err))
+			retry = append(retry, t)
+			continue
+		}
+		frame.Arrivals = append(frame.Arrivals, t)
+	}
+	if len(retry) > 0 {
+		x.mu.Lock()
+		x.pending = append(retry, x.pending...)
+		x.mu.Unlock()
+	}
+	return frame, errors.Join(errs...)
+}
+
+func sortViews(v []CaravanView) {
+	sort.Slice(v, func(i, j int) bool { return v[i].Caravan < v[j].Caravan })
+}
+
+func (x *World) unload(ctx context.Context, t domain.Trip) error {
+	e, err := domain.CargoEntry(unloadKey(t.Caravan), domain.EntryUnload, t.Route.To, t.Owner, t.Caravan, t.Cargo)
+	if err != nil {
+		return err
+	}
+	if _, err := x.ledger.Post(ctx, WorldActor, e); err != nil {
+		return err
+	}
+	return x.store.SetStatus(ctx, t.Caravan, ports.TripArrived)
+}
+
+// Caravans returns how many caravans are on the map, per zone.
+func (x *World) Caravans() map[domain.ZoneID]int {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	out := map[domain.ZoneID]int{}
+	for id, z := range x.zones {
+		out[id] = len(z.trips)
+	}
+	return out
+}
