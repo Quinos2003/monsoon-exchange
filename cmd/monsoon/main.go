@@ -37,6 +37,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/bots"
+	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/ticker"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/ws"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/outbound/memory"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/outbound/postgres"
@@ -125,7 +126,7 @@ func loopback(addr string) bool {
 type app struct {
 	handler   http.Handler
 	gateway   *ws.Gateway
-	world     domain.World
+	world     *service.World
 	exchanges map[string]*service.Exchange
 	ledger    *service.Ledger
 	bots      []bots.Bot
@@ -136,6 +137,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	var store ports.LedgerStore = memory.NewLedgerStore()
 	var epochs ports.EpochStore = &memory.EpochStore{}
 	var playerStore ports.PlayerStore = &memory.PlayerStore{}
+	var trips ports.TripStore = &memory.TripStore{}
 	closeFn := func() {}
 	if cfg.databaseURL != "" {
 		pool, err := pgxpool.New(ctx, cfg.databaseURL)
@@ -147,7 +149,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 			return nil, fmt.Errorf("migrate: %w", err)
 		}
 		store, epochs, closeFn = postgres.NewLedgerStore(pool), postgres.NewEpochStore(pool), pool.Close
-		playerStore = postgres.NewPlayerStore(pool)
+		playerStore, trips = postgres.NewPlayerStore(pool), postgres.NewTripStore(pool)
 	}
 	ledger := service.NewLedger(store)
 	goods := domain.Goods()
@@ -193,6 +195,17 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	gwCfg := cfg.gateway
 	gwCfg.OriginPatterns = cfg.origins
 	gw := ws.New(markets, ledger, players, goods, gwCfg, log)
+	// The world resumes stored trips at the current tick: caravans that
+	// arrived while the server was down unload on the first tick.
+	world, err := service.NewWorld(coast, ledger, trips)
+	if err == nil {
+		err = world.Restore(ctx, ticker.TickAt(time.Now()))
+	}
+	if err != nil {
+		closeFn()
+		return nil, fmt.Errorf("world: %w", err)
+	}
+	gw.AttachWorld(world)
 	botList, err := newBots(ctx, gw.Market, coast, ledger, playerStore, goods, log)
 	if err != nil {
 		closeFn()
@@ -212,7 +225,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 		}
 		fmt.Fprintln(w, "ok")
 	})
-	return &app{handler: mux, gateway: gw, world: coast, exchanges: exchanges, ledger: ledger, bots: botList, close: closeFn}, nil
+	return &app{handler: mux, gateway: gw, world: world, exchanges: exchanges, ledger: ledger, bots: botList, close: closeFn}, nil
 }
 
 // botSecretHash is the stored hash of every bot: 32 zero bytes. No known
@@ -286,6 +299,9 @@ func botCount(world domain.World, goods []domain.Asset) int {
 	return len(world.Ports) * (len(goods) + 1)
 }
 
+// framePublishEvery sends clients every 2nd world tick (10 Hz).
+const framePublishEvery = 2
+
 // reconcileEvery is how often the ledger is checked for drift.
 const reconcileEvery = time.Minute
 
@@ -329,7 +345,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	}
 	srv := &http.Server{Addr: cfg.addr, Handler: a.handler, ReadHeaderTimeout: 5 * time.Second}
 	// Shutdown order: stop accepting, end WebSocket sessions (GoingAway),
-	// then close the exchange and the database.
+	// stop the background loops, then close the exchanges and the database.
 	defer a.close()
 	defer a.gateway.Shutdown()
 	// Runs before the two defers above (LIFO) on every return path,
@@ -337,7 +353,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	stopLoops := startLoops(ctx, a, cfg.bots, log)
 	defer func() {
 		if !stopLoops(5 * time.Second) {
-			log.Warn("bots still stepping at shutdown")
+			log.Warn("background loops still running at shutdown")
 		}
 	}()
 	errc := make(chan error, 1)
@@ -359,15 +375,17 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 // halted reports errors that stop a bot for good.
 func halted(err error) bool { return errors.Is(err, service.ErrHalted) }
 
-// startLoops runs the reconciliation loop and, if enabled, the bots on a
-// context of their own. The returned stop cancels them and waits up to
-// timeout for both to return, reporting whether they did. A bot step in
-// flight settles in the ledger even after cancel, so stop must return
-// before the exchange and the database close.
+// startLoops runs the reconciliation loop, the world ticker and, if
+// enabled, the bots on a context of their own. The returned stop cancels
+// them and waits up to timeout for all to return, reporting whether they
+// did. A bot step or a world tick in flight settles in the ledger even
+// after cancel, so stop must return before the exchanges and the database
+// close.
 func startLoops(ctx context.Context, a *app, runBots bool, log *slog.Logger) (stop func(timeout time.Duration) bool) {
 	loops, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() { reconcileLoop(loops, a.ledger, reconcileEvery, log) })
+	wg.Go(func() { ticker.Run(loops, a.world, a.gateway, framePublishEvery, time.Now, log) })
 	if runBots {
 		wg.Go(func() { bots.Run(loops, botInterval, log, halted, a.bots...) })
 	}
