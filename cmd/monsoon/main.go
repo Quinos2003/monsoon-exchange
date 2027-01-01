@@ -12,6 +12,8 @@
 //	                      drive a player's session.
 //	MONSOON_FAUCET        "1" grants new players a starting purse; off otherwise
 //	MONSOON_MAX_PLAYERS   cap on registered players (default 1000)
+//	MONSOON_CLIENT_IP_HEADER  header a trusted proxy sets to the client IP
+//	                      (Fly-Client-IP on Fly); hello limits use it
 //	MONSOON_BOTS          "off" stops the liquidity bots from trading (their
 //	                      names stay reserved)
 package main
@@ -84,6 +86,7 @@ func configFromEnv() (config, error) {
 			c.origins = append(c.origins, o)
 		}
 	}
+	c.gateway.ClientIPHeader = strings.TrimSpace(os.Getenv("MONSOON_CLIENT_IP_HEADER"))
 	if v := os.Getenv("MONSOON_MAX_PLAYERS"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
@@ -107,6 +110,9 @@ func (c config) warnings() []string {
 	}
 	if c.faucet {
 		w = append(w, "MONSOON_FAUCET=1: every new player is granted a starting purse")
+	}
+	if h := c.gateway.ClientIPHeader; h != "" {
+		w = append(w, "MONSOON_CLIENT_IP_HEADER="+strconv.Quote(h)+": hello limits trust this header; only safe behind a proxy that sets it")
 	}
 	return w
 }

@@ -416,6 +416,15 @@ func TestConfigWarnings(t *testing.T) {
 	if len(config{addr: "127.0.0.1:1", origins: []string{"*"}}.warnings()) == 0 {
 		t.Error("no warning for origin *")
 	}
+	trusting := config{addr: "127.0.0.1:1"}
+	trusting.gateway.ClientIPHeader = "Fly-Client-IP"
+	if len(trusting.warnings()) == 0 {
+		t.Error("no warning for a trusted client IP header")
+	}
+	t.Setenv("MONSOON_CLIENT_IP_HEADER", " Fly-Client-IP ")
+	if c, err := configFromEnv(); err != nil || c.gateway.ClientIPHeader != "Fly-Client-IP" {
+		t.Errorf("env not read: %+v %v", c.gateway, err)
+	}
 }
 
 // TestRestartReleasesOrphanHolds runs against Postgres: an order rests, the

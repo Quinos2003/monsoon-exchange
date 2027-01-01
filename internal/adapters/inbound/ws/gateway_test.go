@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -373,5 +375,28 @@ func TestCommandsRouteByPort(t *testing.T) {
 	}
 	if m := g.Market("saltmere"); m.Port() != "saltmere" {
 		t.Fatal("publishing market port")
+	}
+}
+
+// TestClientIPHeader: hellos are limited by the trusted proxy header only
+// when it is configured and holds an IP; otherwise by the TCP peer.
+func TestClientIPHeader(t *testing.T) {
+	req := func(header string) *http.Request {
+		r := httptest.NewRequest("GET", "/ws", nil)
+		r.RemoteAddr = "10.0.0.9:5555" // the proxy
+		if header != "" {
+			r.Header.Set("Fly-Client-IP", header)
+		}
+		return r
+	}
+	g, _ := newTestGateway(&fakeMarket{})
+	if ip := g.clientIP(req("203.0.113.7")); ip != "10.0.0.9" {
+		t.Fatalf("header trusted without being configured: %s", ip)
+	}
+	g.cfg.ClientIPHeader = "Fly-Client-IP"
+	for header, want := range map[string]string{"203.0.113.7": "203.0.113.7", " 2001:db8::1 ": "2001:db8::1", "": "10.0.0.9", "not-an-ip": "10.0.0.9"} {
+		if ip := g.clientIP(req(header)); ip != want {
+			t.Errorf("header %q: got %s, want %s", header, ip, want)
+		}
 	}
 }
