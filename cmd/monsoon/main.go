@@ -199,7 +199,7 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	// arrived while the server was down unload on the first tick.
 	world, err := service.NewWorld(coast, ledger, trips)
 	if err == nil {
-		err = world.Restore(ctx, ticker.TickAt(time.Now()))
+		err = restoreWorld(ctx, world, ticker.TickAt(time.Now()), log)
 	}
 	if err != nil {
 		closeFn()
@@ -400,4 +400,16 @@ func startLoops(ctx context.Context, a *app, runBots bool, log *slog.Logger) (st
 			return false
 		}
 	}
+}
+
+// restoreWorld resumes stored trips at tick. Only an unreadable trip store
+// stops the boot: records that were skipped or queued for retry are logged
+// and the rest are served, so one bad row cannot keep the server down.
+func restoreWorld(ctx context.Context, world *service.World, tick int64, log *slog.Logger) error {
+	err := world.Restore(ctx, tick)
+	if err != nil && !errors.Is(err, service.ErrTripStoreUnavailable) {
+		log.Error("world restore", "err", err)
+		return nil
+	}
+	return err
 }
