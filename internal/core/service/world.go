@@ -44,6 +44,9 @@ var ErrTripStoreUnavailable = errors.New("trip store unavailable")
 // Like ErrTripStoreUnavailable it means nothing was restored.
 var ErrBandStoreUnavailable = errors.New("band store unavailable")
 
+// ErrRouteClosed is returned for a sea lane closed by the monsoon.
+var ErrRouteClosed = errors.New("route closed this season")
+
 // CaravanView is a caravan as clients see it.
 type CaravanView struct {
 	Caravan   string
@@ -208,8 +211,14 @@ func (x *World) Dispatch(ctx context.Context, tick int64, owner, from, to string
 	if err != nil {
 		return domain.Trip{}, err
 	}
-	speed := int64(RoadSpeed)
+	// The season at departure fixes the trip: the monsoon closes sea lanes
+	// and floods slow roads.
+	season, _ := domain.SeasonAt(tick)
+	speed := int64(RoadSpeed) * season.RoadSpeedPct() / 100
 	if route.Sea {
+		if !season.SeaOpen() {
+			return domain.Trip{}, fmt.Errorf("%w: %s to %s in the %s", ErrRouteClosed, from, to, season)
+		}
 		speed = SeaSpeed
 	}
 	trip := domain.Trip{Caravan: "pending", Owner: owner, Route: route, Depart: tick, Speed: speed, Cargo: maps.Clone(cargo), Escorts: escorts}
