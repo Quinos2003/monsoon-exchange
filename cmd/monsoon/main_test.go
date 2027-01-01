@@ -542,6 +542,16 @@ func TestBotNameHeldByPlayerIsNotAdopted(t *testing.T) {
 		if len(list) != botCount(coast, goods)-1 {
 			t.Fatalf("run %d: %d bots, want %d", run, len(list), botCount(coast, goods)-1)
 		}
+		// Makers requote on staggered ticks, using every phase of the cycle.
+		phases := map[int]int{}
+		for _, b := range list {
+			if mm, ok := b.(*bots.MarketMaker); ok {
+				phases[mm.Phase]++
+			}
+		}
+		if len(phases) != botRequote {
+			t.Fatalf("maker phases %v, want all %d used", phases, botRequote)
+		}
 	}
 	if !strings.Contains(logs.String(), "bot=mm-kaveri-rice") {
 		t.Fatalf("held name not logged: %s", logs.String())
