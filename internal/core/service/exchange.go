@@ -170,12 +170,18 @@ func (x *Exchange) post(ctx context.Context, e domain.JournalEntry) error {
 
 // book returns good's book after checking the exchange may still act: not
 // halted and still the port's only exchange.
+//
+// The lease is checked here and again after the engine runs, before
+// anything is settled. That makes each command safe but not exclusive: a
+// lease can be lost between checks, and another process may then open the
+// port. Even so no ledger entry is ever applied twice (keys are scoped by
+// epoch) and the old exchange halts at its next check.
 func (x *Exchange) book(ctx context.Context, good domain.Asset) (*domain.Book, error) {
 	if x.halted != nil {
 		return nil, fmt.Errorf("%w: %w", ErrHalted, x.halted)
 	}
-	if err := x.lease.Alive(ctx); err != nil {
-		return nil, x.halt(fmt.Errorf("%w: %v", ports.ErrLeaseLost, err))
+	if err := x.stillLeased(ctx); err != nil {
+		return nil, err
 	}
 	b, ok := x.books[good]
 	if !ok {
@@ -238,6 +244,9 @@ func (x *Exchange) Place(ctx context.Context, good domain.Asset, cmd domain.Plac
 		return evs, err
 	}
 	x.reserved[orderRef{good, evs[0].OrderID}] = &reservation{player: cmd.Player, asset: asset, amount: amount}
+	if err := x.stillLeased(ctx); err != nil {
+		return evs, err
+	}
 	return evs, x.settle(ctx, good, b, evs)
 }
 
@@ -253,6 +262,9 @@ func (x *Exchange) Cancel(ctx context.Context, good domain.Asset, cmd domain.Can
 	}
 	evs := b.Cancel(cmd)
 	if err := x.record(ctx, ports.MarketRecord{Good: good, Cancel: &cmd, Events: evs}); err != nil {
+		return evs, err
+	}
+	if err := x.stillLeased(ctx); err != nil {
 		return evs, err
 	}
 	return evs, x.settle(ctx, good, b, evs)
@@ -352,8 +364,18 @@ func (x *Exchange) release(ctx context.Context, good domain.Asset, b *domain.Boo
 	return x.post(ctx, e)
 }
 
+// stillLeased halts the exchange if its lease is gone.
+func (x *Exchange) stillLeased(ctx context.Context) error {
+	if err := x.lease.Alive(ctx); err != nil {
+		return x.halt(fmt.Errorf("%w: %v", ports.ErrLeaseLost, err))
+	}
+	return nil
+}
+
 // record appends to the event log. The engine has already applied the
-// command, so a failed append halts the exchange.
+// command, so a failed append halts the exchange. A record carries no ledger
+// receipt: auditors tie a trade to its fill by recomputing the key
+// fill:<good>:<seq> under the actor exchange:<port>:<epoch>.
 func (x *Exchange) record(ctx context.Context, rec ports.MarketRecord) error {
 	rec.Port, rec.Epoch = x.port, x.epoch
 	if err := x.log.Append(ctx, rec); err != nil {
@@ -367,7 +389,9 @@ func (x *Exchange) halt(err error) error {
 	return fmt.Errorf("%w: %w", ErrHalted, err)
 }
 
-// Depth returns up to n levels per side of good's book.
+// Depth returns up to n levels per side of good's book. Reads do not check
+// the lease and may serve a halted or superseded exchange's view; never
+// build a write path on them.
 func (x *Exchange) Depth(good domain.Asset, n int) (bids, asks []domain.DepthLevel, err error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -432,4 +456,28 @@ func (x *Exchange) Book(good domain.Asset) *domain.Book {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	return x.books[good]
+}
+
+// Alive reports whether the exchange can still act: not halted and still
+// holding its port lease. It is cheap enough for a health check.
+func (x *Exchange) Alive(ctx context.Context) error {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.halted != nil {
+		return fmt.Errorf("%w: %w", ErrHalted, x.halted)
+	}
+	return x.lease.Alive(ctx)
+}
+
+// Remaining returns how much of order id still rests in good's book, or 0
+// if it no longer rests.
+func (x *Exchange) Remaining(good domain.Asset, id uint64) int64 {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if b, ok := x.books[good]; ok {
+		if o, resting := b.Order(id); resting {
+			return o.Remaining
+		}
+	}
+	return 0
 }
