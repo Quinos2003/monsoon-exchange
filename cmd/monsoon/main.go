@@ -402,12 +402,12 @@ func startLoops(ctx context.Context, a *app, runBots bool, log *slog.Logger) (st
 	}
 }
 
-// restoreWorld resumes stored trips at tick. Only an unreadable trip store
-// stops the boot: records that were skipped or queued for retry are logged
+// restoreWorld resumes stored trips at tick. Only an unreadable trip or
+// band store stops the boot: records that were skipped or queued for retry are logged
 // and the rest are served, so one bad row cannot keep the server down.
 func restoreWorld(ctx context.Context, world *service.World, tick int64, log *slog.Logger) error {
 	err := world.Restore(ctx, tick)
-	if err != nil && !errors.Is(err, service.ErrTripStoreUnavailable) {
+	if err != nil && !errors.Is(err, service.ErrTripStoreUnavailable) && !errors.Is(err, service.ErrBandStoreUnavailable) {
 		log.Error("world restore", "err", err)
 		return nil
 	}
