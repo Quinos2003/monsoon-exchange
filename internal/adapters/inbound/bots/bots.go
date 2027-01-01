@@ -33,27 +33,31 @@ var FairPrices = map[domain.Asset]int64{
 }
 
 // MarketMaker keeps a ladder of Levels bids and asks around a fair price
-// that random-walks by up to DriftBps basis points per step. Each step it
-// cancels its previous quotes and posts fresh ones.
+// that random-walks by up to DriftBps basis points per step and is pulled
+// RevertBps basis points of the gap back toward its starting price, so the
+// market wanders but stays near FairPrices. Each step it cancels its
+// previous quotes and posts fresh ones.
 type MarketMaker struct {
-	Player   string
-	Good     domain.Asset
-	Levels   int
-	StepBps  int64 // distance between ladder rungs, in basis points of fair
-	DriftBps int64
-	Qty      int64
-	MinPrice int64
-	market   Market
-	rng      *rand.Rand
-	fair     int64
-	resting  []uint64
-	coid     int
+	Player    string
+	Good      domain.Asset
+	Levels    int
+	StepBps   int64 // distance between ladder rungs, in basis points of fair
+	DriftBps  int64
+	RevertBps int64
+	Qty       int64
+	MinPrice  int64
+	market    Market
+	rng       *rand.Rand
+	fair      int64
+	anchor    int64
+	resting   []uint64
+	coid      int
 }
 
 // NewMarketMaker returns a maker for good starting at fair.
 func NewMarketMaker(m Market, player string, good domain.Asset, fair int64, seed uint64) *MarketMaker {
-	return &MarketMaker{Player: player, Good: good, Levels: 3, StepBps: 50, DriftBps: 100, Qty: 5,
-		MinPrice: 10, market: m, rng: rand.New(rand.NewPCG(seed, 0x6d6d)), fair: fair}
+	return &MarketMaker{Player: player, Good: good, Levels: 3, StepBps: 50, DriftBps: 100, RevertBps: 100, Qty: 5,
+		MinPrice: 10, market: m, rng: rand.New(rand.NewPCG(seed, 0x6d6d)), fair: fair, anchor: fair}
 }
 
 // Fair returns the current reference price.
@@ -73,7 +77,8 @@ func (b *MarketMaker) Step(ctx context.Context) error {
 	}
 	b.resting = b.resting[:0]
 	drift := b.fair * (b.rng.Int64N(2*b.DriftBps+1) - b.DriftBps) / 10_000
-	b.fair = max(b.MinPrice, b.fair+drift)
+	revert := (b.anchor - b.fair) * b.RevertBps / 10_000
+	b.fair = max(b.MinPrice, b.fair+drift+revert)
 	step := max(1, b.fair*b.StepBps/10_000)
 	for i := int64(1); i <= int64(b.Levels); i++ {
 		for _, q := range []struct {
@@ -147,19 +152,46 @@ func (b *Taker) Step(ctx context.Context) error {
 	return err
 }
 
-// Run steps every bot each interval until ctx ends. Bot errors are logged
-// and do not stop the others.
-func Run(ctx context.Context, interval time.Duration, log *slog.Logger, bots ...Bot) {
+// warnEvery is the most often one bot's step failures are logged.
+const warnEvery = 30 * time.Second
+
+// Run steps every bot each interval until ctx ends, and returns after the
+// step in flight finishes. A bot error does not stop the others. If
+// fatal(err) is true (say, the exchange halted) that bot is logged once and
+// stopped; other errors are logged at most once per warnEvery per bot, with
+// the number suppressed in between.
+func Run(ctx context.Context, interval time.Duration, log *slog.Logger, fatal func(error) bool, bots ...Bot) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	type state struct {
+		stopped    bool
+		lastWarn   time.Time
+		suppressed int
+	}
+	st := make([]state, len(bots))
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			for _, b := range bots {
-				if err := b.Step(ctx); err != nil && ctx.Err() == nil {
-					log.Warn("bot step failed", "err", err)
+		case now := <-t.C:
+			for i, b := range bots {
+				s := &st[i]
+				if s.stopped {
+					continue
+				}
+				err := b.Step(ctx)
+				if err == nil || ctx.Err() != nil {
+					continue
+				}
+				switch {
+				case fatal != nil && fatal(err):
+					s.stopped = true
+					log.Error("bot stopped", "bot", i, "err", err)
+				case now.Sub(s.lastWarn) >= warnEvery:
+					log.Warn("bot step failed", "bot", i, "err", err, "suppressed", s.suppressed)
+					s.lastWarn, s.suppressed = now, 0
+				default:
+					s.suppressed++
 				}
 			}
 		}
