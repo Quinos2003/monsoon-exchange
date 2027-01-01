@@ -69,8 +69,21 @@ function renderBook(): void {
 function renderBalances(spendable: Record<string, number>, held: Record<string, number>): void {
   const assets = Array.from(new Set([...Object.keys(spendable), ...Object.keys(held)])).sort();
   const fmt = (a: string, v: number | undefined) => (v === undefined ? "" : a === "COIN" ? formatCoins(v) : String(v));
-  const rows = assets.map((a) => `<tr><td>${a}</td><td>${fmt(a, spendable[a])}</td><td class="held">${fmt(a, held[a])}</td></tr>`);
-  $("balances").innerHTML = `<tr><th></th><th>free</th><th>held</th></tr>${rows.join("")}`;
+  const row = (tag: "th" | "td", cells: string[]) => {
+    const tr = document.createElement("tr");
+    cells.forEach((text, i) => {
+      const cell = document.createElement(tag);
+      cell.textContent = text;
+      if (tag === "td" && i === 2) cell.className = "held";
+      tr.appendChild(cell);
+    });
+    return tr;
+  };
+  // Server strings go in as text, never markup.
+  $("balances").replaceChildren(
+    row("th", ["", "free", "held"]),
+    ...assets.map((a) => row("td", [a, fmt(a, spendable[a]), fmt(a, held[a])])),
+  );
 }
 
 function renderOrders(): void {
@@ -107,6 +120,7 @@ function onMessage(m: Outbound): void {
       }
       state.player = m.player;
       state.goods = m.goods;
+      if (!state.goods.includes(state.selected) && state.goods[0] !== undefined) state.selected = state.goods[0];
       $("who").textContent = `${m.player} @ ${m.port}`;
       $("login").hidden = true;
       $("app").hidden = false;
@@ -144,6 +158,7 @@ function onMessage(m: Outbound): void {
       break;
     }
     case "error":
+      if (m.reqId !== undefined) state.pending.delete(m.reqId);
       if (!state.player) {
         $("login-error").textContent = m.message;
         if (m.code === "bad-credentials" && usedSavedSecret) {
@@ -172,19 +187,30 @@ async function login(name: string, typedSecret: string): Promise<void> {
     return;
   }
   conn?.close(); // a failed earlier attempt
-  conn = new Connection(wsURL(), onMessage, () => ($("order-msg").textContent = "disconnected; reload to rejoin"));
+  // Late events from a superseded socket are ignored.
+  const c: Connection = new Connection(
+    wsURL(),
+    (m) => {
+      if (c === conn) onMessage(m);
+    },
+    () => {
+      if (c === conn) $("order-msg").textContent = "disconnected; reload to rejoin";
+    },
+  );
+  conn = c;
   try {
-    await conn.opened();
+    await c.opened();
   } catch {
-    $("login-error").textContent = "cannot reach the exchange";
+    if (c === conn) $("login-error").textContent = "cannot reach the exchange";
     return;
   }
+  if (c !== conn) return;
   view ??= new BookView($("stage"));
   const saved = localStorage.getItem(secretKey(name));
   const secret = typedSecret || saved || undefined;
   lastName = name;
   usedSavedSecret = !typedSecret && saved !== null;
-  conn.send(secret ? { type: "hello", player: name, secret } : { type: "hello", player: name });
+  c.send(secret ? { type: "hello", player: name, secret } : { type: "hello", player: name });
 }
 
 $("login-form").addEventListener("submit", (ev) => {
@@ -193,8 +219,9 @@ $("login-form").addEventListener("submit", (ev) => {
 });
 
 // ?player=name logs in directly (with this browser's saved secret, if any),
-// for quick local testing.
-const preset = new URLSearchParams(location.search).get("player");
+// for quick local testing. Dev builds only: in production a shared link
+// would otherwise register names in visitors' browsers.
+const preset = import.meta.env.DEV ? new URLSearchParams(location.search).get("player") : null;
 if (preset) void login(preset, "");
 
 $("order-form").addEventListener("submit", (ev) => {
