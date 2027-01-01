@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -56,6 +57,12 @@ type Config struct {
 	// HelloRate and HelloBurst bound hello attempts per client IP.
 	HelloRate  float64 // per second
 	HelloBurst float64
+	// ClientIPHeader, if set, names a request header holding the client's
+	// IP, set by a reverse proxy in front (Fly sets Fly-Client-IP). Without
+	// it every client behind a proxy shares the proxy's IP and one hello
+	// bucket. Only set it behind a proxy that overwrites the header, or
+	// clients can pick their own bucket. Empty uses the TCP peer address.
+	ClientIPHeader string
 }
 
 func (c *Config) defaults() {
@@ -182,7 +189,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	ip := g.clientIP(r)
 	c := &client{ip: ip, send: make(chan any, sendBuffer),
 		commands: newBucket(g.cfg.CommandRate, g.cfg.CommandBurst, g.now())}
 	go g.writeLoop(ctx, cancel, conn, c.send)
@@ -589,4 +596,28 @@ func (b *bucket) take(now time.Time) bool {
 	}
 	b.tokens--
 	return true
+}
+
+// clientIP is the key hellos are rate-limited by: the trusted proxy header
+// when configured and holding a valid IP, else the TCP peer address. IPv6
+// addresses are reduced to their /64, since one host can hold a whole /64
+// and would otherwise get 2^64 buckets.
+func (g *Gateway) clientIP(r *http.Request) string {
+	if h := g.cfg.ClientIPHeader; h != "" {
+		if ip := net.ParseIP(strings.TrimSpace(r.Header.Get(h))); ip != nil {
+			return bucketKey(ip)
+		}
+	}
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if ip := net.ParseIP(host); ip != nil {
+		return bucketKey(ip)
+	}
+	return host
+}
+
+func bucketKey(ip net.IP) string {
+	if ip.To4() != nil {
+		return ip.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String()
 }

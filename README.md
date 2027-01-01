@@ -108,6 +108,35 @@ These hold at all times. Tests assert them; reconciliation checks them in produc
 | Domain | any registrar | ₹70 to ₹100 |
 | **Total** | | **₹1,200 to ₹1,800** |
 
+## Deploy
+
+Configs only; nothing here creates accounts or deploys. One game-server machine runs everything (gateway, five exchanges, world, bots); each port's exchange holds an exclusive lease, so do not scale it out.
+
+**Game server (Fly.io, `bom`).** `Dockerfile` builds a static binary into a distroless non-root image; `fly.toml` runs one always-on `shared-cpu-1x` machine with a `/healthz` check.
+
+```
+fly launch --no-deploy --copy-config      # once; keeps fly.toml
+fly secrets set DATABASE_URL='<Neon direct connection string>'
+fly deploy
+```
+
+**Postgres (Neon).** Create a project in an Indian or nearby region and use the **direct** connection string, not the pooled one: exchange leases are session advisory locks, which a transaction-mode pooler (PgBouncer) breaks. Migrations run at startup.
+
+**Client (Cloudflare Pages).** Connect the repo with build command `cd client && npm ci && npm run build`, output directory `client/dist`, and build variable `VITE_WS_URL=wss://<fly-app>.fly.dev/ws`. Then set `MONSOON_ORIGINS` in `fly.toml` to the Pages host (and any custom domain).
+
+**Environment.**
+
+| Variable | Where | Set to |
+|---|---|---|
+| `DATABASE_URL` | Fly secret | Neon direct connection string. Never commit it; locally it lives in the gitignored `.env`. |
+| `MONSOON_ADDR` | fly.toml | `0.0.0.0:8080` (Fly's proxy terminates TLS) |
+| `MONSOON_ORIGINS` | fly.toml | Pages host(s), e.g. `monsoon-exchange.pages.dev`; never `*` |
+| `MONSOON_FAUCET` | fly.toml | `0` (off). `1` gives each new player a starting purse; keep it off in public until the caravan and frame caps in #20 exist. With it off a new player starts with nothing, so a public launch needs another way to fund players first (tracked in #20) |
+| `MONSOON_CLIENT_IP_HEADER` | fly.toml | `Fly-Client-IP`, so hello limits are per player rather than shared through Fly's proxy. Safe only because the machine is reachable solely through Fly's proxy, which overwrites the header; leave unset when no such proxy sets it |
+| `MONSOON_MAX_PLAYERS` | fly.toml | registration cap |
+| `MONSOON_BOTS` | fly.toml | `off` to stop the liquidity bots |
+| `VITE_WS_URL` | Pages build | the server's `wss://` URL |
+
 ## Local development
 
 ```
@@ -146,7 +175,7 @@ Server settings (all optional):
 
 Players register by saying hello with a new name; the welcome carries a secret shown once, which every later hello must present. If the connection drops before the welcome arrives, the secret is lost and the name stays taken; the player must register under a new name.
 
-Hellos are rate-limited per client IP, taken from the TCP peer address. Behind a reverse proxy every client shares the proxy's IP and therefore one bucket; `X-Forwarded-For` is not read. The limiter forgets every IP once it tracks more than 10,000, so a flood of distinct IPs resets everyone's budget.
+Hellos are rate-limited per client IP, taken from the TCP peer address, or from the header named by `MONSOON_CLIENT_IP_HEADER` when it holds a valid IP. Behind a reverse proxy without that setting every client shares the proxy's IP and one bucket; set it only for a proxy that overwrites the header (Fly's `Fly-Client-IP`), or clients can choose their own bucket. `X-Forwarded-For` is not read. The limiter forgets every IP once it tracks more than 10,000, so a flood of distinct IPs resets everyone's budget.
 
 Secrets live only in a gitignored `.env`.
 

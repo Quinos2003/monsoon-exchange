@@ -416,6 +416,15 @@ func TestConfigWarnings(t *testing.T) {
 	if len(config{addr: "127.0.0.1:1", origins: []string{"*"}}.warnings()) == 0 {
 		t.Error("no warning for origin *")
 	}
+	trusting := config{addr: "127.0.0.1:1"}
+	trusting.gateway.ClientIPHeader = "Fly-Client-IP"
+	if len(trusting.warnings()) == 0 {
+		t.Error("no warning for a trusted client IP header")
+	}
+	t.Setenv("MONSOON_CLIENT_IP_HEADER", " Fly-Client-IP ")
+	if c, err := configFromEnv(); err != nil || c.gateway.ClientIPHeader != "Fly-Client-IP" {
+		t.Errorf("env not read: %+v %v", c.gateway, err)
+	}
 }
 
 // TestRestartReleasesOrphanHolds runs against Postgres: an order rests, the
@@ -882,5 +891,34 @@ func TestSeasonAnnouncedOnce(t *testing.T) {
 	_, _ = s.Tick(context.Background(), domain.SeasonTicks+5)
 	if realm.n != 2 {
 		t.Fatalf("next season not announced: %d", realm.n)
+	}
+}
+
+// TestOpenWhenFreeWaitsForALeftoverLease: a port still leased by a killed
+// process is retried until free, gives up after the wait, and any other
+// error is returned at once.
+func TestOpenWhenFreeWaitsForALeftoverLease(t *testing.T) {
+	ctx := context.Background()
+	var slept time.Duration
+	sleep := func(d time.Duration) { slept += d }
+	busy := 2
+	x, err := openWhenFree(ctx, time.Minute, sleep, func() (*service.Exchange, error) {
+		if busy > 0 {
+			busy--
+			return nil, ports.ErrPortBusy
+		}
+		return &service.Exchange{}, nil
+	})
+	if err != nil || x == nil || slept != 4*time.Second {
+		t.Fatalf("got %v %v after %s", x, err, slept)
+	}
+	slept = 0
+	if _, err := openWhenFree(ctx, 10*time.Second, sleep, func() (*service.Exchange, error) { return nil, ports.ErrPortBusy }); !errors.Is(err, ports.ErrPortBusy) || slept != 10*time.Second {
+		t.Fatalf("busy forever: %v after %s", err, slept)
+	}
+	slept = 0
+	boom := errors.New("db down")
+	if _, err := openWhenFree(ctx, time.Minute, sleep, func() (*service.Exchange, error) { return nil, boom }); !errors.Is(err, boom) || slept != 0 {
+		t.Fatalf("other error: %v after %s", err, slept)
 	}
 }
