@@ -353,21 +353,56 @@ func TestRefusedLoadCancelIsRetriedNotTheLoad(t *testing.T) {
 	}
 }
 
-// TestLoadRetriedUntilItSettles: a load that keeps failing stays queued.
+// TestLoadRetriedUntilItSettles: a load that keeps failing stays queued
+// and is retried with backoff until it lands.
 func TestLoadRetriedUntilItSettles(t *testing.T) {
 	ctx := context.Background()
 	w, l, s := newTestWorld(t)
-	l.retryable = 3 // Dispatch, tick 1 and tick 2 fail
+	l.retryable = 3 // Dispatch and the next two attempts fail
 	if _, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 5}); !errors.Is(err, ErrLoadPending) {
 		t.Fatalf("got %v", err)
 	}
-	for tick := int64(1); tick <= 2; tick++ {
-		if _, err := w.Tick(ctx, tick); !errors.Is(err, ports.ErrRetryable) || s.recs["c1"].Status != ports.TripLoading {
-			t.Fatalf("tick %d: %v", tick, err)
+	failures := 0
+	for tick := int64(1); tick <= 20 && s.recs["c1"].Status == ports.TripLoading; tick++ {
+		if _, err := w.Tick(ctx, tick); errors.Is(err, ports.ErrRetryable) {
+			failures++
 		}
 	}
-	if f, err := w.Tick(ctx, 3); err != nil || countViews(f) != 1 || s.recs["c1"].Status != ports.TripTravelling {
-		t.Fatalf("load not retried a third time: %v", err)
+	if s.recs["c1"].Status != ports.TripTravelling || failures != 2 {
+		t.Fatalf("status %s after %d failed retries", s.recs["c1"].Status, failures)
+	}
+}
+
+// TestFailingUnloadBacksOff: an unload the ledger keeps refusing is tried
+// a bounded number of times, not on every tick, and lands once it can.
+func TestFailingUnloadBacksOff(t *testing.T) {
+	ctx := context.Background()
+	w, l, _ := newTestWorld(t)
+	trip, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrive := trip.ArrivalTick()
+	l.retryable = 1 << 30 // the ledger refuses everything
+	attempts := 0
+	const down = 1100 // 55 s of ticks
+	for tick := arrive; tick < arrive+down; tick++ {
+		before := l.retryable
+		w.Tick(ctx, tick) //nolint:errcheck // failures are expected
+		attempts += before - l.retryable
+	}
+	// Gaps of 1, 2, 4... 64 ticks, then every 100: about 17 tries, not 1000.
+	if attempts > 20 || attempts < 10 {
+		t.Fatalf("%d unload attempts in %d ticks", attempts, down)
+	}
+	l.retryable = 0
+	landed := false
+	for tick := arrive + down; tick < arrive+down+maxRetryDelay+1 && !landed; tick++ {
+		f, _ := w.Tick(ctx, tick)
+		landed = len(f.Arrivals) == 1
+	}
+	if !landed || bal(l, domain.PlayerAccount("saltmere", "asha"), domain.Rice) != 5 {
+		t.Fatal("unload did not land within one backoff period of the ledger recovering")
 	}
 }
 

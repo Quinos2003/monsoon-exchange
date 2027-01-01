@@ -27,6 +27,7 @@ import (
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/ws"
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/outbound/memory"
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
+	"github.com/Quinos2003/monsoon-exchange/internal/core/ports"
 	"github.com/Quinos2003/monsoon-exchange/internal/core/service"
 )
 
@@ -697,5 +698,54 @@ func TestCaravanHaulsRiceToSaltmere(t *testing.T) {
 	}
 	if err := a.ledger.Reconcile(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// badTripStore serves one good and one poisoned trip, or fails outright.
+type badTripStore struct {
+	ports.TripStore
+	down bool
+	good domain.Trip
+}
+
+func (s *badTripStore) Active(context.Context) ([]ports.TripRecord, error) {
+	if s.down {
+		return nil, errors.New("connection refused")
+	}
+	poisoned := s.good
+	poisoned.Caravan, poisoned.Speed = "c0", 0 // would divide by zero
+	return []ports.TripRecord{{Trip: poisoned, Status: ports.TripTravelling}, {Trip: s.good, Status: ports.TripTravelling}}, nil
+}
+
+// TestRestoreWorldBootsPastBadRecords: one poisoned trip row is logged and
+// skipped, the good caravan is on the map, and only an unreadable store
+// stops the boot.
+func TestRestoreWorldBootsPastBadRecords(t *testing.T) {
+	ctx := context.Background()
+	coast := domain.Coast()
+	route, _ := coast.RouteBetween("kaveri", "saltmere")
+	good := domain.Trip{Caravan: "c1", Owner: "asha", Route: route, Speed: 8, Cargo: map[domain.Asset]int64{domain.Rice: 1}}
+	store := &badTripStore{TripStore: &memory.TripStore{}, good: good}
+	world, err := service.NewWorld(coast, service.NewLedger(memory.NewLedgerStore()), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	if err := restoreWorld(ctx, world, 10, slog.New(slog.NewTextHandler(&logs, nil))); err != nil {
+		t.Fatalf("a bad record stopped the boot: %v", err)
+	}
+	if !strings.Contains(logs.String(), "c0") {
+		t.Fatalf("skipped record not logged: %s", logs.String())
+	}
+	total := 0
+	for _, n := range world.Caravans() {
+		total += n
+	}
+	if total != 1 {
+		t.Fatalf("%d caravans on the map, want the good one", total)
+	}
+	store.down = true
+	if err := restoreWorld(ctx, world, 10, slog.New(slog.NewTextHandler(io.Discard, nil))); !errors.Is(err, service.ErrTripStoreUnavailable) {
+		t.Fatalf("unreadable store: got %v", err)
 	}
 }

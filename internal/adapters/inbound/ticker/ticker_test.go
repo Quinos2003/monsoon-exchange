@@ -1,9 +1,12 @@
 package ticker
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -84,3 +87,52 @@ func TestRunTicksForwardAndPublishes(t *testing.T) {
 		t.Fatalf("published %v", r.published)
 	}
 }
+
+// failing fails every tick without building a frame.
+type failing struct {
+	mu        sync.Mutex
+	ticks     int
+	published int
+}
+
+func (f *failing) Tick(context.Context, int64) (service.Frame, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ticks++
+	return service.Frame{}, errors.New("ledger down")
+}
+
+func (f *failing) PublishFrame(context.Context, service.Frame) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.published++
+}
+
+// TestFailingTicksLogOnceAndPublishNothing: a persistent failure is logged
+// once per warnEvery, not 20 times a second, and no empty frame goes out.
+func TestFailingTicksLogOnceAndPublishNothing(t *testing.T) {
+	var logs bytes.Buffer
+	var mu sync.Mutex
+	log := slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return logs.Write(p)
+	}), nil))
+	w := &failing{}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	Run(ctx, w, w, 1, time.Now, log)
+	w.mu.Lock()
+	ticks, published := w.ticks, w.published
+	w.mu.Unlock()
+	mu.Lock()
+	warnings := strings.Count(logs.String(), "world tick")
+	mu.Unlock()
+	if ticks < 3 || warnings != 1 || published != 0 {
+		t.Fatalf("%d failing ticks gave %d warnings and %d frames", ticks, warnings, published)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
