@@ -278,3 +278,89 @@ func (s *syncBuffer) String() string {
 	defer s.mu.Unlock()
 	return s.b.String()
 }
+
+func TestMakerRequotesEveryNSteps(t *testing.T) {
+	m := &fakeMarket{}
+	b := NewMarketMaker(m, "mm", domain.Rice, 1000, 1)
+	b.Every, b.Phase = 3, 0
+	counts := []int{}
+	for range 6 {
+		if err := b.Step(ctx); err != nil {
+			t.Fatal(err)
+		}
+		counts = append(counts, len(m.places))
+	}
+	// Quotes on the first step (nothing rests), then on steps 3 and 6.
+	if counts[0] == 0 || counts[1] != counts[0] || counts[2] == counts[1] || counts[4] != counts[3] || counts[5] == counts[4] {
+		t.Fatalf("place counts by step %v", counts)
+	}
+}
+
+func TestPortFair(t *testing.T) {
+	if PortFair("kaveri", domain.Rice) >= PortFair("ambergate", domain.Rice) {
+		t.Fatal("rice should be cheaper where it grows")
+	}
+	if PortFair("nowhere", domain.Salt) != FairPrices[domain.Salt] {
+		t.Fatal("unknown port should use the base price")
+	}
+}
+
+// TestPhasesSpreadRequotes: makers with the same Every and distinct phases
+// requote on different ticks, not all at once.
+func TestPhasesSpreadRequotes(t *testing.T) {
+	const n, every = 5, 5
+	markets := make([]*fakeMarket, n)
+	makers := make([]*MarketMaker, n)
+	for i := range n {
+		markets[i] = &fakeMarket{}
+		makers[i] = NewMarketMaker(markets[i], "mm", domain.Rice, 1000, uint64(i+1))
+		makers[i].Every, makers[i].Phase = every, i
+	}
+	step := func() []int {
+		before := make([]int, n)
+		for i, m := range markets {
+			before[i] = len(m.places)
+		}
+		var quoted []int
+		for i, mm := range makers {
+			if err := mm.Step(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if len(markets[i].places) > before[i] {
+				quoted = append(quoted, i)
+			}
+		}
+		return quoted
+	}
+	step() // everyone quotes once: nothing rests yet
+	for tick := 2; tick <= 11; tick++ {
+		if q := step(); len(q) > (n+every-1)/every {
+			t.Fatalf("tick %d: makers %v requoted together", tick, q)
+		}
+	}
+}
+
+// TestPortFairTable pins the price table to the coast map: every table
+// port exists (a rename cannot silently fall back to base prices), every
+// port and good has a positive price, and ports differ.
+func TestPortFairTable(t *testing.T) {
+	coast := domain.Coast()
+	for port := range portFactors {
+		if _, ok := coast.Port(port); !ok {
+			t.Fatalf("price table port %q is not on the coast", port)
+		}
+	}
+	for _, port := range coast.PortNames() {
+		if _, ok := portFactors[port]; !ok {
+			t.Fatalf("coast port %q has no price table entry", port)
+		}
+		for _, g := range domain.Goods() {
+			if PortFair(port, g) <= 0 {
+				t.Fatalf("%s %s priced %d", port, g, PortFair(port, g))
+			}
+		}
+	}
+	if PortFair("kaveri", domain.Rice) == PortFair("ambergate", domain.Rice) {
+		t.Fatal("ports should price rice differently")
+	}
+}

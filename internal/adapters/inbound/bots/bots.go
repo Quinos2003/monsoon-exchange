@@ -32,6 +32,27 @@ var FairPrices = map[domain.Asset]int64{
 	domain.Pepper: 3000, domain.Iron: 2500, domain.Copper: 2800, domain.Cloth: 2000, domain.Indigo: 3500,
 }
 
+// portFactors make each port cheap in what it produces and dear in what it
+// wants (the README's world table), in percent of FairPrices. Unlisted
+// goods are 100.
+var portFactors = map[string]map[domain.Asset]int64{
+	"kaveri":    {domain.Rice: 70, domain.Jute: 70, domain.Iron: 130, domain.Salt: 130},
+	"saltmere":  {domain.Salt: 60, domain.Fish: 70, domain.Timber: 130, domain.Cloth: 125},
+	"ambergate": {domain.Timber: 65, domain.Pepper: 70, domain.Rice: 130, domain.Salt: 125},
+	"tamraghat": {domain.Iron: 70, domain.Copper: 70, domain.Pepper: 130, domain.Cloth: 125},
+	"indrasar":  {domain.Cloth: 70, domain.Indigo: 70, domain.Jute: 130, domain.Copper: 125},
+}
+
+// PortFair returns the starting fair price of good at port. The spread
+// between ports is what makes carrying cargo worth it.
+func PortFair(port string, good domain.Asset) int64 {
+	f, ok := portFactors[port][good]
+	if !ok {
+		f = 100
+	}
+	return FairPrices[good] * f / 100
+}
+
 // MarketMaker keeps a ladder of Levels bids and asks around a fair price
 // that random-walks by up to DriftBps basis points per step and is pulled
 // RevertBps basis points of the gap back toward its starting price, so the
@@ -46,12 +67,18 @@ type MarketMaker struct {
 	RevertBps int64
 	Qty       int64
 	MinPrice  int64
-	market    Market
-	rng       *rand.Rand
-	fair      int64
-	anchor    int64
-	resting   []uint64
-	coid      int
+	// Every > 1 requotes only every Every steps (or when nothing rests),
+	// to cut command volume. Phase shifts which steps those are, so many
+	// makers with the same Every spread their requotes over the cycle.
+	Every   int
+	Phase   int
+	steps   int
+	market  Market
+	rng     *rand.Rand
+	fair    int64
+	anchor  int64
+	resting []uint64
+	coid    int
 }
 
 // NewMarketMaker returns a maker for good starting at fair.
@@ -70,6 +97,10 @@ func (b *MarketMaker) nextCOID() string {
 
 // Step requotes the ladder.
 func (b *MarketMaker) Step(ctx context.Context) error {
+	b.steps++
+	if b.Every > 1 && len(b.resting) > 0 && (b.steps+b.Phase)%b.Every != 0 {
+		return nil
+	}
 	for _, id := range b.resting {
 		if _, err := b.market.Cancel(ctx, b.Good, domain.CancelOrder{Player: b.Player, OrderID: id}); err != nil {
 			return err

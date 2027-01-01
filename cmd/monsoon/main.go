@@ -45,7 +45,7 @@ import (
 	"github.com/Quinos2003/monsoon-exchange/internal/core/service"
 )
 
-// Port is the single P1 port.
+// Port is the home port: new players start here.
 const Port = "kaveri"
 
 // Starting purses.
@@ -55,6 +55,7 @@ const (
 	botCoins      = 1_000_000 * domain.CowriesPerCoin
 	botGoods      = 20_000
 	botInterval   = time.Second
+	botRequote    = 5 // market makers requote every 5 steps
 )
 
 const defaultMaxPlayers = 1000
@@ -122,12 +123,13 @@ func loopback(addr string) bool {
 
 // app is the wired server.
 type app struct {
-	handler  http.Handler
-	gateway  *ws.Gateway
-	exchange *service.Exchange
-	ledger   *service.Ledger
-	bots     []bots.Bot
-	close    func()
+	handler   http.Handler
+	gateway   *ws.Gateway
+	world     domain.World
+	exchanges map[string]*service.Exchange
+	ledger    *service.Ledger
+	bots      []bots.Bot
+	close     func()
 }
 
 func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
@@ -149,16 +151,32 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 	}
 	ledger := service.NewLedger(store)
 	goods := domain.Goods()
-	// Open takes the port's epoch and returns every hold left by a previous
-	// run: orders are round-scoped. The event log is in memory (audit and
-	// replay checks within this epoch).
-	exchange, err := service.Open(ctx, Port, ledger, &memory.EventLog{}, epochs, goods)
-	if err != nil {
-		closeFn()
-		return nil, fmt.Errorf("open exchange: %w", err)
-	}
+	coast := domain.Coast()
+	// Open takes each port's epoch and returns every hold left by a
+	// previous run: orders are round-scoped. The event log is in memory
+	// (audit and replay checks within this epoch).
+	exchanges := map[string]*service.Exchange{}
+	var markets []ws.Market
 	poolClose := closeFn
-	closeFn = func() { exchange.Close(); poolClose() }
+	closeFn = func() {
+		for _, x := range exchanges {
+			x.Close()
+		}
+		poolClose()
+	}
+	for _, port := range coast.PortNames() {
+		x, err := service.Open(ctx, port, ledger, &memory.EventLog{}, epochs, goods)
+		if err != nil {
+			closeFn()
+			return nil, fmt.Errorf("open exchange %s: %w", port, err)
+		}
+		exchanges[port] = x
+		markets = append(markets, x)
+	}
+	if coast.PortNames()[0] != Port {
+		closeFn()
+		return nil, fmt.Errorf("home port %s must be the map's first port", Port)
+	}
 	var purse service.Purse
 	if cfg.faucet {
 		purse = service.Purse{domain.Coin: startingCoins}
@@ -171,11 +189,11 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 		maxPlayers = defaultMaxPlayers
 	}
 	// Bots are rows in the player store too; the cap is for people.
-	players := service.NewPlayers(playerStore, ledger, Port, purse, maxPlayers+botCount(goods))
+	players := service.NewPlayers(playerStore, ledger, Port, purse, maxPlayers+botCount(coast, goods))
 	gwCfg := cfg.gateway
 	gwCfg.OriginPatterns = cfg.origins
-	gw := ws.New(exchange, ledger, players, goods, gwCfg, log)
-	botList, err := newBots(ctx, gw.Market(), ledger, playerStore, goods, log)
+	gw := ws.New(markets, ledger, players, goods, gwCfg, log)
+	botList, err := newBots(ctx, gw.Market, coast, ledger, playerStore, goods, log)
 	if err != nil {
 		closeFn()
 		return nil, err
@@ -183,16 +201,18 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 
 	mux := http.NewServeMux()
 	mux.Handle("GET /ws", gw)
-	// healthz is cheap: the process answers and the exchange still holds
+	// healthz is cheap: the process answers and every exchange still holds
 	// its epoch lease. Reconciliation runs on a timer in run, not here.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		if err := exchange.Alive(r.Context()); err != nil {
-			http.Error(w, "exchange not live", http.StatusServiceUnavailable)
-			return
+		for _, x := range exchanges {
+			if err := x.Alive(r.Context()); err != nil {
+				http.Error(w, "exchange not live", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		fmt.Fprintln(w, "ok")
 	})
-	return &app{handler: mux, gateway: gw, exchange: exchange, ledger: ledger, bots: botList, close: closeFn}, nil
+	return &app{handler: mux, gateway: gw, world: coast, exchanges: exchanges, ledger: ledger, bots: botList, close: closeFn}, nil
 }
 
 // botSecretHash is the stored hash of every bot: 32 zero bytes. No known
@@ -202,19 +222,20 @@ func build(ctx context.Context, cfg config, log *slog.Logger) (*app, error) {
 var botSecretHash = make([]byte, 32)
 
 // newBots reserves the bot names in the player store (before the server
-// accepts anyone, so players cannot claim them), funds each bot once and
-// returns one market maker per good and two takers. They trade through the
-// gateway's publishing market so clients see their orders. A bot name that
-// a player already holds (say, registered before this version reserved
-// the names) is skipped with an error log: that player is never funded or
-// driven as a bot.
-func newBots(ctx context.Context, market ws.Market, ledger *service.Ledger, store ports.PlayerStore, goods []domain.Asset, log *slog.Logger) ([]bots.Bot, error) {
+// accepts anyone, so players cannot claim them), funds each bot once at its
+// port and returns, per port, a market maker per good quoting around that
+// port's fair price plus a taker. They trade through the gateway's
+// publishing markets so clients see their orders. A bot name that a player
+// already holds (say, registered before this version reserved the names) is
+// skipped with an error log: that player is never funded or driven as a bot.
+func newBots(ctx context.Context, marketAt func(port string) ws.Market, world domain.World, ledger *service.Ledger, store ports.PlayerStore, goods []domain.Asset, log *slog.Logger) ([]bots.Bot, error) {
 	purse := service.Purse{domain.Coin: botCoins}
 	for _, g := range goods {
 		purse[g] = botGoods
 	}
-	// fund reserves and funds name, reporting false if a player holds it.
-	fund := func(name string) (bool, error) {
+	// fund reserves and funds name at port, reporting false if a player
+	// holds the name.
+	fund := func(port, name string) (bool, error) {
 		err := store.Register(ctx, name, botSecretHash, math.MaxInt)
 		if errors.Is(err, ports.ErrPlayerExists) {
 			hash, _, herr := store.SecretHash(ctx, name)
@@ -228,32 +249,42 @@ func newBots(ctx context.Context, market ws.Market, ledger *service.Ledger, stor
 		} else if err != nil {
 			return false, fmt.Errorf("reserve bot %s: %w", name, err)
 		}
-		return true, service.MintPurse(ctx, ledger, Port, "bots:"+Port, "bots:"+name, name, purse)
+		return true, service.MintPurse(ctx, ledger, port, "bots:"+port, "bots:"+name, name, purse)
 	}
 	var out []bots.Bot
-	for i, g := range goods {
-		name := "mm-" + strings.ToLower(string(g))
-		if ok, err := fund(name); err != nil {
-			return nil, err
-		} else if ok {
-			out = append(out, bots.NewMarketMaker(market, name, g, bots.FairPrices[g], uint64(i+1)))
+	seed := uint64(0)
+	for _, port := range world.PortNames() {
+		market := marketAt(port)
+		for _, g := range goods {
+			seed++
+			name := "mm-" + port + "-" + strings.ToLower(string(g))
+			if ok, err := fund(port, name); err != nil {
+				return nil, err
+			} else if ok {
+				mm := bots.NewMarketMaker(market, name, g, bots.PortFair(port, g), seed)
+				// Spread requotes over the cycle instead of every maker
+				// cancelling and reposting on the same tick.
+				mm.Levels, mm.Every, mm.Phase = 2, botRequote, int(seed%botRequote)
+				out = append(out, mm)
+			}
 		}
-	}
-	for i := 1; i <= 2; i++ {
-		name := fmt.Sprintf("taker-%d", i)
-		if ok, err := fund(name); err != nil {
+		name := "taker-" + port
+		if ok, err := fund(port, name); err != nil {
 			return nil, err
 		} else if ok {
-			out = append(out, bots.NewTaker(market, name, goods, uint64(100+i)))
+			out = append(out, bots.NewTaker(market, name, goods, 100+seed))
 		}
 	}
 	return out, nil
 }
 
 // botCount is how many bot names newBots reserves. The player cap adds it
-// because bots are rows in the player store; if it changes (a new good),
-// the cap for people on an existing database shifts by the difference.
-func botCount(goods []domain.Asset) int { return len(goods) + 2 }
+// because bots are rows in the player store; if it changes (a new good or
+// port), the cap for people on an existing database shifts by the
+// difference.
+func botCount(world domain.World, goods []domain.Asset) int {
+	return len(world.Ports) * (len(goods) + 1)
+}
 
 // reconcileEvery is how often the ledger is checked for drift.
 const reconcileEvery = time.Minute
