@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
@@ -19,6 +20,7 @@ func Run(t *testing.T, newStore func(t *testing.T) ports.TripStore) {
 	t.Run("RoundTrip", func(t *testing.T) { roundTrip(t, newStore(t)) })
 	t.Run("StatusLifecycle", func(t *testing.T) { lifecycle(t, newStore(t)) })
 	t.Run("UnknownCaravan", func(t *testing.T) { unknown(t, newStore(t)) })
+	t.Run("ConcurrentCreateUnique", func(t *testing.T) { concurrentCreate(t, newStore(t)) })
 }
 
 func sample() domain.Trip {
@@ -101,5 +103,32 @@ func lifecycle(t *testing.T, s ports.TripStore) {
 func unknown(t *testing.T, s ports.TripStore) {
 	if err := s.SetStatus(ctx, "c404", ports.TripArrived); !errors.Is(err, ports.ErrUnknownTrip) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// concurrentCreate: callers racing to create trips never get the same id,
+// and every trip they created is stored.
+func concurrentCreate(t *testing.T, s ports.TripStore) {
+	const n = 50
+	ids := make([]string, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() { ids[i], errs[i] = s.Create(context.Background(), sample()) })
+	}
+	wg.Wait()
+	seen := map[string]bool{}
+	for i, id := range ids {
+		if errs[i] != nil {
+			t.Fatal(errs[i])
+		}
+		if seen[id] {
+			t.Fatalf("id %s returned twice", id)
+		}
+		seen[id] = true
+	}
+	active, err := s.Active(context.Background())
+	if err != nil || len(active) != n {
+		t.Fatalf("stored %d of %d: %v", len(active), n, err)
 	}
 }
