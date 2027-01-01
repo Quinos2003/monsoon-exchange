@@ -42,6 +42,21 @@ const (
 // MinRaidSeedLen is the shortest seed RaidRoll should be given, in bytes.
 const MinRaidSeedLen = 16
 
+// ErrInvalidRaidSeed rejects a missing or short raid seed. An empty key
+// would still "work" in HMAC and silently make rolls predictable.
+var ErrInvalidRaidSeed = errors.New("invalid raid seed")
+
+// ValidRaidSeed rejects a seed shorter than MinRaidSeedLen. Services that
+// roll raids must check their seed with it before the first roll. Seeds
+// come from crypto/rand in an adapter (the core stays deterministic) and
+// must never be logged or put in an event or frame.
+func ValidRaidSeed(seed []byte) error {
+	if len(seed) < MinRaidSeedLen {
+		return fmt.Errorf("%w: %d bytes, want at least %d", ErrInvalidRaidSeed, len(seed), MinRaidSeedLen)
+	}
+	return nil
+}
+
 // CaravanDefense is a caravan's defence rating with escorts hired.
 func CaravanDefense(escorts int64) int64 { return 1 + 2*escorts }
 

@@ -157,3 +157,14 @@ func TestTripEscorts(t *testing.T) {
 		}
 	}
 }
+
+func TestRaidSeeds(t *testing.T) {
+	for _, bad := range [][]byte{nil, {}, []byte("short")} {
+		if !errors.Is(ValidRaidSeed(bad), ErrInvalidRaidSeed) {
+			t.Fatalf("seed %q accepted", bad)
+		}
+	}
+	if ValidRaidSeed(testSeed) != nil {
+		t.Fatal("16-byte seed rejected")
+	}
+}
