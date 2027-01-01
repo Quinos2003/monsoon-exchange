@@ -30,20 +30,37 @@ func TestBandStep(t *testing.T) {
 	if b.Step() != b {
 		t.Fatal("a band on its target moved")
 	}
-	for _, bad := range []Band{{ID: "B", Owner: "ravi"}, {ID: "b", Owner: ReservedPlayer}, {ID: "b", Owner: "ravi", Pos: Point{-1, 0}}} {
+	for _, bad := range []Band{{ID: "B", Owner: "ravi"}, {ID: "c7", Owner: "ravi"}, {ID: "b", Owner: ReservedPlayer}, {ID: "b", Owner: "ravi", Pos: Point{-1, 0}}} {
 		if err := bad.Validate(); !errors.Is(err, ErrInvalidBand) {
 			t.Errorf("%+v: %v", bad, err)
 		}
 	}
 }
 
+var testSeed = []byte("0123456789abcdef")
+
+// TestRaidRollIsKeyed: without the server's seed the rolls cannot be
+// predicted, so an attacker cannot pick a winning tick.
+func TestRaidRollIsKeyed(t *testing.T) {
+	other := []byte("fedcba9876543210")
+	same := 0
+	for tick := range int64(200) {
+		if RaidRoll(testSeed, "b1", "c1", tick) == RaidRoll(other, "b1", "c1", tick) {
+			same++
+		}
+	}
+	if same > 20 { // about 2 of 200 agree by chance
+		t.Fatalf("%d of 200 rolls match under a different seed", same)
+	}
+}
+
 func TestRaidOdds(t *testing.T) {
 	// The roll is fixed by its inputs and spread evenly enough that the
 	// hit rate tracks strength/(strength+defense).
-	if RaidRoll("b1", "c1", 10) != RaidRoll("b1", "c1", 10) {
+	if RaidRoll(testSeed, "b1", "c1", 10) != RaidRoll(testSeed, "b1", "c1", 10) {
 		t.Fatal("roll not deterministic")
 	}
-	if RaidRoll("b1", "c1", 10) == RaidRoll("b1", "c1", 11) && RaidRoll("b1", "c1", 11) == RaidRoll("b1", "c1", 12) {
+	if RaidRoll(testSeed, "b1", "c1", 10) == RaidRoll(testSeed, "b1", "c1", 11) && RaidRoll(testSeed, "b1", "c1", 11) == RaidRoll(testSeed, "b1", "c1", 12) {
 		t.Fatal("roll ignores the tick")
 	}
 	for _, escorts := range []int64{0, 1, 5} {
@@ -51,7 +68,7 @@ func TestRaidOdds(t *testing.T) {
 		hits := 0
 		const n = 4000
 		for tick := range int64(n) {
-			r := RaidRoll("b1", "c1", tick)
+			r := RaidRoll(testSeed, "b1", "c1", tick)
 			if r < 0 || r >= 100 {
 				t.Fatalf("roll %d", r)
 			}
@@ -83,6 +100,13 @@ func TestLootEntry(t *testing.T) {
 	}
 	if e.Kind != EntryLoot || e.Postings[0] != (Posting{CargoAccount("asha", "c1"), Rice, -5}) || e.Postings[1] != (Posting{CargoAccount("ravi", "b1"), Rice, 5}) {
 		t.Fatalf("entry %+v", e)
+	}
+	// Bands and caravans have separate ids, so loot cannot land in the
+	// raider's own caravan or come out of a band.
+	for _, ids := range [][2]string{{"c1", "c1"}, {"c1", "c7"}, {"b2", "b1"}, {"x1", "b1"}} {
+		if _, err := LootEntry("k", "asha", ids[0], "ravi", ids[1], map[Asset]int64{Rice: 1}); !errors.Is(err, ErrInvalidEntry) {
+			t.Fatalf("loot from %s to %s: got %v", ids[0], ids[1], err)
+		}
 	}
 	if _, err := LootEntry("k", "asha", "c1", "ravi", "b1", map[Asset]int64{Rice: 0}); err == nil {
 		t.Fatal("zero loot accepted")
