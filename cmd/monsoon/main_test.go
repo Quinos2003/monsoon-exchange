@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,7 +22,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/adapters/inbound/ws"
+	"github.com/Quinos2003/monsoon-exchange/internal/adapters/outbound/memory"
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
+	"github.com/Quinos2003/monsoon-exchange/internal/core/service"
 )
 
 type testClient struct {
@@ -508,5 +513,61 @@ func TestBotNamesCannotBeClaimed(t *testing.T) {
 	c.send(ws.Inbound{Type: "hello", Player: "mm-rice"})
 	if e := c.next(ws.TypeError); e["code"] != ws.CodeNameTaken {
 		t.Fatalf("got %v", e)
+	}
+}
+
+// TestBotNameHeldByPlayerIsNotAdopted: a player who registered a bot name
+// before this version reserved it is neither funded nor driven as a bot,
+// and their secret still works. A restart funds the real bots only once.
+func TestBotNameHeldByPlayerIsNotAdopted(t *testing.T) {
+	ctx := context.Background()
+	ledger := service.NewLedger(memory.NewLedgerStore())
+	players := &memory.PlayerStore{}
+	human := sha256.Sum256(bytes.Repeat([]byte{9}, 32))
+	if err := players.Register(ctx, "mm-rice", human[:], 10); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	goods := domain.Goods()
+	for run := 1; run <= 2; run++ {
+		list, err := newBots(ctx, nil, ledger, players, goods, log)
+		if err != nil {
+			t.Fatalf("run %d: %v", run, err)
+		}
+		if len(list) != botCount(goods)-1 {
+			t.Fatalf("run %d: %d bots, want %d", run, len(list), botCount(goods)-1)
+		}
+	}
+	if !strings.Contains(logs.String(), "bot=mm-rice") {
+		t.Fatalf("held name not logged: %s", logs.String())
+	}
+	if n, _ := ledger.Balance(ctx, domain.PlayerAccount(Port, "mm-rice"), domain.Rice); n != 0 {
+		t.Fatalf("player holding a bot name was credited %d rice", n)
+	}
+	if hash, _, _ := players.SecretHash(ctx, "mm-rice"); !bytes.Equal(hash, human[:]) {
+		t.Fatal("player's secret replaced")
+	}
+	if n, _ := ledger.Balance(ctx, domain.PlayerAccount(Port, "mm-jute"), domain.Jute); n != botGoods {
+		t.Fatalf("bot funded %d jute after a restart, want %d once", n, botGoods)
+	}
+	if err := ledger.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWaitBots(t *testing.T) {
+	done := make(chan struct{})
+	short, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if waitBots(short, done) {
+		t.Fatal("reported done while bots still ran")
+	}
+	close(done)
+	if !waitBots(context.Background(), done) {
+		t.Fatal("did not see the loop return")
+	}
+	if !halted(fmt.Errorf("x: %w", service.ErrHalted)) || halted(errors.New("other")) {
+		t.Fatal("halted misclassifies")
 	}
 }

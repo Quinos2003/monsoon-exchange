@@ -1,8 +1,14 @@
 package bots
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Quinos2003/monsoon-exchange/internal/core/domain"
 )
@@ -127,4 +133,148 @@ func TestTakerBudgetsFromBestAsk(t *testing.T) {
 	if buys == 0 || buys == len(m.places) {
 		t.Fatalf("one-sided taker: %d buys of %d", buys, len(m.places))
 	}
+}
+
+// TestMarketMakerCancelsOnlyItsLastLadder: each requote cancels the
+// previous step's six orders, not every order it ever placed.
+func TestMarketMakerCancelsOnlyItsLastLadder(t *testing.T) {
+	m := &fakeMarket{}
+	mm := NewMarketMaker(m, "mm-rice", domain.Rice, 1000, 1)
+	for step := 1; step <= 3; step++ {
+		if err := mm.Step(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if want := 6 * (step - 1); len(m.cancels) != want {
+			t.Fatalf("after step %d: %d cancels, want %d", step, len(m.cancels), want)
+		}
+	}
+}
+
+// TestMarketMakerAtTinyPrices: near the floor the ladder never quotes a
+// price below 1 or two rungs at one price.
+func TestMarketMakerAtTinyPrices(t *testing.T) {
+	m := &fakeMarket{}
+	mm := NewMarketMaker(m, "mm-rice", domain.Rice, 3, 1)
+	mm.DriftBps, mm.MinPrice = 0, 1
+	if err := mm.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[[2]int64]bool{}
+	for _, p := range m.places {
+		key := [2]int64{int64(p.Side), p.Price}
+		if p.Price < 1 || seen[key] {
+			t.Fatalf("bad quote %+v in %+v", p, m.places)
+		}
+		seen[key] = true
+	}
+	if len(m.places) != 5 { // bids 2 and 1 (0 skipped), asks 4, 5, 6
+		t.Fatalf("%d quotes: %+v", len(m.places), m.places)
+	}
+}
+
+// TestMarketMakerRevertsToAnchor: over many steps the fair price stays
+// near where it started instead of wandering off.
+func TestMarketMakerRevertsToAnchor(t *testing.T) {
+	mm := NewMarketMaker(&fakeMarket{}, "mm-rice", domain.Rice, 1200, 7)
+	for range 100_000 {
+		if err := mm.Step(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if f := mm.Fair(); f < 1200*7/10 || f > 1200*13/10 {
+			t.Fatalf("fair %d drifted more than 30%% from 1200", f)
+		}
+	}
+}
+
+func TestTakerChanceZeroNeverTrades(t *testing.T) {
+	m := &fakeMarket{asks: []domain.DepthLevel{{Price: 100, Qty: 10}}}
+	tk := NewTaker(m, "taker-1", []domain.Asset{domain.Rice}, 1)
+	tk.Chance = 0
+	for range 100 {
+		if err := tk.Step(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(m.places) != 0 {
+		t.Fatalf("%d orders at chance 0", len(m.places))
+	}
+}
+
+// stepBot counts steps and fails as told.
+type stepBot struct {
+	mu    sync.Mutex
+	steps int
+	err   func(n int) error
+}
+
+func (b *stepBot) Step(context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.steps++
+	if b.err != nil {
+		return b.err(b.steps)
+	}
+	return nil
+}
+
+func (b *stepBot) count() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.steps
+}
+
+var errFatal = errors.New("halted")
+
+func TestRunIsolatesStopsAndRateLimits(t *testing.T) {
+	var logs syncBuffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	fatal := &stepBot{err: func(int) error { return errFatal }}
+	flaky := &stepBot{err: func(int) error { return errors.New("blip") }}
+	healthy := &stepBot{}
+	c, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Run(c, time.Millisecond, log, func(err error) bool { return errors.Is(err, errFatal) }, fatal, flaky, healthy)
+	}()
+	for healthy.count() < 50 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+	if fatal.count() != 1 {
+		t.Fatalf("fatal bot stepped %d times, want 1", fatal.count())
+	}
+	if flaky.count() < 50 {
+		t.Fatalf("flaky bot stopped after %d steps", flaky.count())
+	}
+	out := logs.String()
+	if n := strings.Count(out, "bot stopped"); n != 1 {
+		t.Fatalf("%d stop logs: %s", n, out)
+	}
+	if n := strings.Count(out, "bot step failed"); n != 1 {
+		t.Fatalf("flaky bot logged %d warnings in under %s, want 1", n, warnEvery)
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe for the logger and the test.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
