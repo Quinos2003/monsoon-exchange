@@ -204,6 +204,15 @@ func TestRestoreResumesTrips(t *testing.T) {
 	if err := restart.Restore(ctx, now); err != nil {
 		t.Fatal(err)
 	}
+	// Before the next tick: the trip that arrived while down is queued for
+	// unloading, not counted on the map.
+	total := 0
+	for _, n := range restart.Caravans() {
+		total += n
+	}
+	if total != 2 {
+		t.Fatalf("%d caravans on the map after restore, want 2 (arrived one excluded)", total)
+	}
 	if s.recs[id].Status != ports.TripTravelling || bal(l, domain.CargoAccount("asha", id), domain.Rice) != 5 {
 		t.Fatal("interrupted load not resumed")
 	}
@@ -265,19 +274,22 @@ func TestRestoreSkipsBadRecords(t *testing.T) {
 	}
 	route, _ := domain.Coast().RouteBetween("kaveri", "saltmere")
 	base := domain.Trip{Owner: "asha", Route: route, Speed: RoadSpeed, Cargo: map[domain.Asset]int64{domain.Rice: 1}}
-	zero, empty, offmap := base, base, base
+	zero, empty, offmap, offmapTo := base, base, base, base
 	zero.Caravan, zero.Speed = "b1", 0
 	empty.Caravan, empty.Cargo = "b2", nil
 	offmap.Caravan = "b3"
 	offmap.Route.From = "atlantis"
+	offmapTo.Caravan = "b4"
+	offmapTo.Route.To = "atlantis"
 	// b* sort before c1, so the bad records are read first.
 	s.recs["b1"] = ports.TripRecord{Trip: zero, Status: ports.TripTravelling}
 	s.recs["b2"] = ports.TripRecord{Trip: empty, Status: ports.TripLoading}
 	s.recs["b3"] = ports.TripRecord{Trip: offmap, Status: ports.TripTravelling}
+	s.recs["b4"] = ports.TripRecord{Trip: offmapTo, Status: ports.TripTravelling}
 
 	restart, _ := NewWorld(domain.Coast(), l, s)
 	err = restart.Restore(ctx, 1)
-	for _, id := range []string{"b1", "b2", "b3"} {
+	for _, id := range []string{"b1", "b2", "b3", "b4"} {
 		if err == nil || !strings.Contains(err.Error(), "skip stored trip "+id) {
 			t.Fatalf("%s not reported: %v", id, err)
 		}
@@ -321,7 +333,7 @@ func TestRestoreQueuesFailedLoads(t *testing.T) {
 func TestRefusedLoadCancelIsRetriedNotTheLoad(t *testing.T) {
 	ctx := context.Background()
 	w, l, s := newTestWorld(t)
-	s.failCancel = 1
+	s.failCancel = 2 // at Dispatch and on the first retry
 	trip, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 51})
 	if !errors.Is(err, ErrLoadPending) || !errors.Is(err, domain.ErrInsufficientFunds) || trip.Caravan != "c1" {
 		t.Fatalf("got %+v, %v", trip, err)
@@ -330,7 +342,10 @@ func TestRefusedLoadCancelIsRetriedNotTheLoad(t *testing.T) {
 		t.Fatal("status")
 	}
 	l.fund("asha", domain.Rice, 10)
-	if f, err := w.Tick(ctx, 1); err != nil || countViews(f) != 0 || s.recs["c1"].Status != ports.TripCancelled {
+	if _, err := w.Tick(ctx, 1); err == nil || s.recs["c1"].Status != ports.TripLoading {
+		t.Fatalf("failed retry not reported or not kept: %v, status %s", err, s.recs["c1"].Status)
+	}
+	if f, err := w.Tick(ctx, 2); err != nil || countViews(f) != 0 || s.recs["c1"].Status != ports.TripCancelled {
 		t.Fatalf("cancel not retried: %v, status %s", err, s.recs["c1"].Status)
 	}
 	if bal(l, domain.CargoAccount("asha", "c1"), domain.Rice) != 0 || bal(l, domain.PlayerAccount("kaveri", "asha"), domain.Rice) != 60 {

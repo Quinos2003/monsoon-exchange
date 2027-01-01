@@ -28,9 +28,11 @@ var ErrUnknownPort = errors.New("unknown port")
 // ErrLoadPending is returned by Dispatch, next to the stored trip, when the
 // trip's outcome is not settled yet: the load failed transiently and is
 // retried every tick, or the load was refused but marking the trip
-// cancelled failed and that is retried instead. The caravan may still
-// depart. Callers must not retry Dispatch on this error, or the goods can
-// ship twice; use the returned trip's Caravan to follow it.
+// cancelled failed and that is retried instead. In the first case the
+// caravan may still depart; in the second it will be cancelled once the
+// store recovers (unless the server restarts first, see Restore). Either
+// way callers must not retry Dispatch on this error, or the goods can ship
+// twice; use the returned trip's Caravan to follow it.
 var ErrLoadPending = errors.New("caravan load pending")
 
 // CaravanView is a caravan as clients see it.
@@ -232,7 +234,9 @@ func (x *World) checkStored(t domain.Trip) error {
 // One bad record never stops the rest: a stored trip that fails checkStored
 // is skipped and left as stored for an operator, a load that fails
 // transiently is queued for retry like Dispatch's, and every problem is
-// returned joined.
+// returned joined. Known limit: cancels queued by a refused load live only
+// in memory, so after a crash Restore retries that trip's load, which can
+// start it if the owner now holds the goods. The ledger stays consistent.
 func (x *World) Restore(ctx context.Context, tick int64) error {
 	recs, err := x.store.Active(ctx)
 	if err != nil {
