@@ -19,7 +19,9 @@ type PortSite struct {
 }
 
 // Route connects two ports along a path that starts at From's position
-// and ends at To's. Routes may be travelled both ways.
+// and ends at To's. Routes may be travelled both ways. Positions are
+// interpolated with integer division, so a trip A->B and one B->A over the
+// same path can differ by up to a metre at the same distance from a port.
 type Route struct {
 	From, To string
 	Path     Path
@@ -33,6 +35,9 @@ type ZoneID struct {
 }
 
 func (z ZoneID) String() string { return fmt.Sprintf("z%d-%d", z.Col, z.Row) }
+
+// MaxZones caps the zone grid so per-zone state stays small.
+const MaxZones = 10_000
 
 // World is the static map: ports, the routes between them and the zone
 // grid that splits simulation across zone servers.
@@ -52,8 +57,13 @@ func (w World) Validate() error {
 	if w.Width <= 0 || w.Height <= 0 || w.Width > MaxCoord || w.Height > MaxCoord {
 		return bad("size %dx%d", w.Width, w.Height)
 	}
+	// A zone may span the whole map along its shorter side, but not be
+	// larger than the map in both directions.
 	if w.ZoneSize <= 0 || w.ZoneSize > w.Width && w.ZoneSize > w.Height {
 		return bad("zone size %d", w.ZoneSize)
+	}
+	if last := w.lastZone(); (last.Col+1)*(last.Row+1) > MaxZones {
+		return bad("zone size %d gives more than %d zones", w.ZoneSize, MaxZones)
 	}
 	ports := map[string]Point{}
 	for _, p := range w.Ports {
