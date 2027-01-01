@@ -25,6 +25,14 @@ const WorldActor = "world"
 // ErrUnknownPort is returned for a port not on the map.
 var ErrUnknownPort = errors.New("unknown port")
 
+// ErrLoadPending is returned by Dispatch, next to the stored trip, when the
+// trip's outcome is not settled yet: the load failed transiently and is
+// retried every tick, or the load was refused but marking the trip
+// cancelled failed and that is retried instead. The caravan may still
+// depart. Callers must not retry Dispatch on this error, or the goods can
+// ship twice; use the returned trip's Caravan to follow it.
+var ErrLoadPending = errors.New("caravan load pending")
+
 // CaravanView is a caravan as clients see it.
 type CaravanView struct {
 	Caravan   string
@@ -92,10 +100,11 @@ type World struct {
 	ledger ports.Ledger
 	store  ports.TripStore
 
-	mu      sync.Mutex
-	zones   map[domain.ZoneID]*zone
-	pending []domain.Trip // arrived, unload not yet posted
-	loading []domain.Trip // load failed for a reason other than funds
+	mu         sync.Mutex
+	zones      map[domain.ZoneID]*zone
+	pending    []domain.Trip // arrived, unload not yet posted
+	loading    []domain.Trip // load failed for a reason other than funds
+	cancelling []string      // load refused, TripCancelled not yet stored
 }
 
 // NewWorld validates w and returns an empty world. Call Restore before the
@@ -121,8 +130,10 @@ func unloadKey(caravan string) string { return "unload:" + caravan }
 // tick. The trip is stored first, then the cargo is loaded; if the owner
 // lacks the goods the trip is cancelled and the ledger error returned. If
 // the load fails any other way (the entry may or may not have committed),
-// the error is returned and the load is retried every tick until it
-// settles, so cargo is never stranded in a caravan nobody moves.
+// Dispatch returns the stored trip and an error matching ErrLoadPending,
+// and the load is retried every tick until it settles, so cargo is never
+// stranded in a caravan nobody moves. Do not retry Dispatch on
+// ErrLoadPending.
 func (x *World) Dispatch(ctx context.Context, tick int64, owner, from, to string, cargo map[domain.Asset]int64) (domain.Trip, error) {
 	if _, ok := x.world.Port(from); !ok {
 		return domain.Trip{}, fmt.Errorf("%w: %s", ErrUnknownPort, from)
@@ -145,13 +156,17 @@ func (x *World) Dispatch(ctx context.Context, tick int64, owner, from, to string
 	if trip.Caravan, err = x.store.Create(ctx, trip); err != nil {
 		return domain.Trip{}, err
 	}
-	if err := x.load(ctx, trip); err != nil {
-		if !errors.Is(err, domain.ErrInsufficientFunds) {
-			x.mu.Lock()
-			x.loading = append(x.loading, trip)
-			x.mu.Unlock()
-		}
+	switch err := x.load(ctx, trip); {
+	case err == nil:
+	case errors.Is(err, errCancelPending):
+		return trip, fmt.Errorf("%w: %w", ErrLoadPending, err)
+	case errors.Is(err, domain.ErrInsufficientFunds):
 		return domain.Trip{}, err
+	default:
+		x.mu.Lock()
+		x.loading = append(x.loading, trip)
+		x.mu.Unlock()
+		return trip, fmt.Errorf("%w: %w", ErrLoadPending, err)
 	}
 	x.place(trip, trip.Depart)
 	return trip, nil
@@ -179,7 +194,12 @@ func (x *World) load(ctx context.Context, t domain.Trip) error {
 	if err != nil {
 		if errors.Is(err, domain.ErrInsufficientFunds) {
 			if serr := x.store.SetStatus(context.WithoutCancel(ctx), t.Caravan, ports.TripCancelled); serr != nil {
-				return errors.Join(err, serr)
+				// Retry only the cancel: retrying the load could start
+				// the trip after the owner was told it was refused.
+				x.mu.Lock()
+				x.cancelling = append(x.cancelling, t.Caravan)
+				x.mu.Unlock()
+				return fmt.Errorf("%w: %w: %w", errCancelPending, err, serr)
 			}
 		}
 		return err
@@ -187,25 +207,62 @@ func (x *World) load(ctx context.Context, t domain.Trip) error {
 	return x.store.SetStatus(ctx, t.Caravan, ports.TripTravelling)
 }
 
+// errCancelPending marks a refused load whose TripCancelled write failed
+// and was queued for retry.
+var errCancelPending = errors.New("cancel pending")
+
+// checkStored rejects a stored trip the world cannot run: one that fails
+// domain validation (a zero speed would divide by zero) or whose ports are
+// not on this map.
+func (x *World) checkStored(t domain.Trip) error {
+	if err := t.Validate(); err != nil {
+		return err
+	}
+	for _, p := range []string{t.Route.From, t.Route.To} {
+		if _, ok := x.world.Port(p); !ok {
+			return fmt.Errorf("%w: %s", ErrUnknownPort, p)
+		}
+	}
+	return nil
+}
+
 // Restore resumes every stored trip: loads interrupted by a crash are
 // retried, and travelling caravans rejoin the zone they are in at tick
 // (or the arrival queue if they got there while the server was down).
+// One bad record never stops the rest: a stored trip that fails checkStored
+// is skipped and left as stored for an operator, a load that fails
+// transiently is queued for retry like Dispatch's, and every problem is
+// returned joined.
 func (x *World) Restore(ctx context.Context, tick int64) error {
 	recs, err := x.store.Active(ctx)
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, r := range recs {
+		if err := x.checkStored(r.Trip); err != nil {
+			errs = append(errs, fmt.Errorf("skip stored trip %s: %w", r.Trip.Caravan, err))
+			continue
+		}
 		if r.Status == ports.TripLoading {
-			if err := x.load(ctx, r.Trip); errors.Is(err, domain.ErrInsufficientFunds) {
+			switch err := x.load(ctx, r.Trip); {
+			case err == nil:
+			case errors.Is(err, errCancelPending):
+				errs = append(errs, fmt.Errorf("cancel %s: %w", r.Trip.Caravan, err))
 				continue
-			} else if err != nil {
-				return fmt.Errorf("resume load of %s: %w", r.Trip.Caravan, err)
+			case errors.Is(err, domain.ErrInsufficientFunds):
+				continue
+			default:
+				errs = append(errs, fmt.Errorf("resume load of %s: %w", r.Trip.Caravan, err))
+				x.mu.Lock()
+				x.loading = append(x.loading, r.Trip)
+				x.mu.Unlock()
+				continue
 			}
 		}
 		x.place(r.Trip, tick)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // Tick advances every zone to tick in parallel, hands caravans that
@@ -215,13 +272,23 @@ func (x *World) Restore(ctx context.Context, tick int64) error {
 func (x *World) Tick(ctx context.Context, tick int64) (Frame, error) {
 	var errs []error
 	x.mu.Lock()
-	loading := x.loading
-	x.loading = nil
+	loading, cancelling := x.loading, x.cancelling
+	x.loading, x.cancelling = nil, nil
 	x.mu.Unlock()
+	for _, id := range cancelling {
+		if err := x.store.SetStatus(ctx, id, ports.TripCancelled); err != nil {
+			errs = append(errs, fmt.Errorf("cancel %s: %w", id, err))
+			x.mu.Lock()
+			x.cancelling = append(x.cancelling, id)
+			x.mu.Unlock()
+		}
+	}
 	for _, t := range loading {
 		switch err := x.load(ctx, t); {
 		case err == nil:
 			x.place(t, tick)
+		case errors.Is(err, errCancelPending):
+			errs = append(errs, fmt.Errorf("cancel %s: %w", t.Caravan, err))
 		case errors.Is(err, domain.ErrInsufficientFunds):
 		default:
 			errs = append(errs, fmt.Errorf("load %s: %w", t.Caravan, err))
