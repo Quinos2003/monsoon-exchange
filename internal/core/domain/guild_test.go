@@ -179,3 +179,25 @@ func TestTradeTaxIsCapped(t *testing.T) {
 		t.Fatal("IsTaxSink misclassifies")
 	}
 }
+
+// TestFeeChecksEveryCredit: a fee split across sinks cannot hide a credit
+// to the mint behind a legitimate one.
+func TestFeeChecksEveryCredit(t *testing.T) {
+	asha := PlayerAccount("kaveri", "asha")
+	fee := func(credits ...Posting) error {
+		e := JournalEntry{IdempotencyKey: "k", Kind: EntryFee, Postings: append([]Posting{{Account: asha, Asset: Coin, Amount: -10}}, credits...)}
+		_, err := e.Apply(map[BalanceKey]int64{{Account: asha, Asset: Coin}: 100})
+		return err
+	}
+	for name, credits := range map[string][]Posting{
+		"stake then mint": {{Account: StakeSink, Asset: Coin, Amount: 5}, {Account: Mint, Asset: Coin, Amount: 5}},
+		"mint then stake": {{Account: Mint, Asset: Coin, Amount: 5}, {Account: StakeSink, Asset: Coin, Amount: 5}},
+	} {
+		if err := fee(credits...); !errors.Is(err, ErrInvalidEntry) {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+	if err := fee(Posting{Account: StakeSink, Asset: Coin, Amount: 5}, Posting{Account: TaxSink("kaveri"), Asset: Coin, Amount: 5}); err != nil {
+		t.Fatalf("fee split between stake and tax sinks: %v", err)
+	}
+}

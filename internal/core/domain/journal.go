@@ -414,15 +414,15 @@ func (e JournalEntry) checkTransfer(ps []parsed) error {
 		if p.acct.Kind != want {
 			return fail(fmt.Sprintf("cannot %s %s: wrong account kind", verb(p.Posting), p.Account))
 		}
+		// Every credit of a fee lands in a sink of spent coin, never the
+		// mint, the one account allowed to go negative.
+		if e.Kind == EntryFee && p.Amount > 0 && p.Account != StakeSink && p.Account != EscortSink && !IsTaxSink(p.Account) {
+			return fail("pays into the stake, escort or a tax sink only")
+		}
 	}
-	// Neither kind may touch the mint, the one account allowed to go
-	// negative: a payout spends only collected tax, and a fee lands only
-	// in a sink that holds spent coin.
-	switch {
-	case e.Kind == EntryPayout && !IsTaxSink(src):
+	// A payout spends only collected tax (it has one payer, src).
+	if e.Kind == EntryPayout && !IsTaxSink(src) {
 		return fail("pays out of a port's tax sink only")
-	case e.Kind == EntryFee && dst != StakeSink && dst != EscortSink && !IsTaxSink(dst):
-		return fail("pays into the stake, escort or a tax sink only")
 	}
 	return nil
 }
