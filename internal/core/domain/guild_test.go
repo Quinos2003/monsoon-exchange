@@ -119,3 +119,63 @@ func TestSeasons(t *testing.T) {
 		t.Fatal("prices")
 	}
 }
+
+// TestPayoutAndFeeNeverTouchTheMint: the mint may go negative, so a payout
+// or fee through it would print coin. Payouts spend only tax; fees land
+// only in sinks of spent coin.
+func TestPayoutAndFeeNeverTouchTheMint(t *testing.T) {
+	bad := []struct {
+		name     string
+		kind     string
+		from, to AccountID
+	}{
+		{"payout from the mint", EntryPayout, Mint, GuildAccount("traders")},
+		{"payout from stakes", EntryPayout, StakeSink, GuildAccount("traders")},
+		{"payout from escorts", EntryPayout, EscortSink, GuildAccount("traders")},
+		{"payout from a look-alike", EntryPayout, SystemAccount("tax-"), GuildAccount("traders")},
+		{"fee into the mint", EntryFee, PlayerAccount("kaveri", "asha"), Mint},
+		{"fee into another sink", EntryFee, PlayerAccount("kaveri", "asha"), SystemAccount("other")},
+	}
+	// Validate as the ledger does before applying.
+	check := func(kind string, from, to AccountID) error {
+		e, err := Transfer("k", kind, from, to, Coin, 1000)
+		if err != nil {
+			return err
+		}
+		_, err = e.Apply(map[BalanceKey]int64{{Account: from, Asset: Coin}: 1000})
+		return err
+	}
+	for _, c := range bad {
+		if err := check(c.kind, c.from, c.to); !errors.Is(err, ErrInvalidEntry) {
+			t.Errorf("%s: got %v", c.name, err)
+		}
+	}
+	if err := check(EntryPayout, TaxSink("kaveri"), GuildAccount("traders")); err != nil {
+		t.Fatalf("payout of tax: %v", err)
+	}
+	for _, sink := range []AccountID{StakeSink, EscortSink, TaxSink("kaveri")} {
+		if err := check(EntryFee, PlayerAccount("kaveri", "asha"), sink); err != nil {
+			t.Fatalf("fee into %s: %v", sink, err)
+		}
+	}
+	if _, err := StakeEntry("k", "kaveri", "asha", 1000); err != nil {
+		t.Fatalf("stake: %v", err)
+	}
+}
+
+// TestTradeTaxIsCapped: the ledger itself refuses tax over MaxTaxBps of the
+// coin paid, whatever rate the service computed.
+func TestTradeTaxIsCapped(t *testing.T) {
+	fill := Fill{Port: "kaveri", Buyer: "asha", Seller: "ravi", Good: Rice, Qty: 1, Coin: 10_000}
+	for tax, ok := range map[int64]bool{0: true, 500: true, 501: false, 9_990: false} {
+		f := fill
+		f.Tax = tax
+		_, err := f.Entry("k")
+		if ok != (err == nil) {
+			t.Errorf("tax %d of 10000: got %v", tax, err)
+		}
+	}
+	if !IsTaxSink(TaxSink("kaveri")) || IsTaxSink(StakeSink) || IsTaxSink(Mint) || IsTaxSink(GuildAccount("tax-kaveri")) {
+		t.Fatal("IsTaxSink misclassifies")
+	}
+}
