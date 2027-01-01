@@ -168,3 +168,17 @@ func TestRaidSeeds(t *testing.T) {
 		t.Fatal("16-byte seed rejected")
 	}
 }
+
+// TestOnlyCaravansLoad: band cargo comes from loot, never from a load;
+// a band may still unload when it docks.
+func TestOnlyCaravansLoad(t *testing.T) {
+	if _, err := CargoEntry("k", EntryLoad, "kaveri", "ravi", "band", map[Asset]int64{Rice: 1}); !errors.Is(err, ErrInvalidEntry) {
+		t.Fatalf("loaded a band: %v", err)
+	}
+	if _, err := CargoEntry("k", EntryLoad, "kaveri", "ravi", "c1", map[Asset]int64{Rice: 1}); err != nil {
+		t.Fatalf("caravan load: %v", err)
+	}
+	if _, err := CargoEntry("k", EntryUnload, "kaveri", "ravi", "band", map[Asset]int64{Rice: 1}); err != nil {
+		t.Fatalf("band unload at dock: %v", err)
+	}
+}

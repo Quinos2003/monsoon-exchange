@@ -30,6 +30,8 @@ const (
 	BandStrength = 3
 	// MaxEscorts caps escorts per caravan.
 	MaxEscorts = 5
+	// EscortFee is the coin (in cowries) paid per escort, once, at loading.
+	EscortFee = 25 * CowriesPerCoin
 )
 
 // Id prefixes keep band and caravan cargo accounts apart: a band id can
@@ -99,9 +101,10 @@ func (b Band) Step() Band {
 // seed, of who attacked what and when. Attack timing is the player's
 // choice, so an unkeyed roll would let an attacker compute every tick's
 // roll in range and attack only on a winning one. seed must be secret,
-// held by the server and never sent to clients, at least MinRaidSeedLen
-// random bytes, and stable for the epoch (stored with it) so a replay
-// recomputes the same rolls.
+// held by the server and never sent to clients, and at least
+// MinRaidSeedLen random bytes. Rolls are never recomputed later (a raid's
+// outcome lives in its loot entry), so a new seed per process start is
+// fine.
 func RaidRoll(seed []byte, band, caravan string, tick int64) int64 {
 	mac := hmac.New(sha256.New, seed)
 	mac.Write([]byte(strconv.Itoa(len(band)) + ":" + band + ":" + caravan + ":" + strconv.FormatInt(tick, 10)))

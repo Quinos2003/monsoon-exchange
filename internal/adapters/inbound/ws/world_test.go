@@ -18,7 +18,7 @@ type fakeWorld struct {
 
 func (fakeWorld) Map() domain.World { return domain.Coast() }
 func (fakeWorld) Now() int64        { return 77 }
-func (f *fakeWorld) Dispatch(_ context.Context, tick int64, owner, from, to string, cargo map[domain.Asset]int64) (domain.Trip, error) {
+func (f *fakeWorld) Dispatch(_ context.Context, tick int64, owner, from, to string, cargo map[domain.Asset]int64, escorts int64) (domain.Trip, error) {
 	f.got = cargo
 	if f.err != nil && !errors.Is(f.err, service.ErrLoadPending) {
 		return domain.Trip{}, f.err
@@ -27,7 +27,7 @@ func (f *fakeWorld) Dispatch(_ context.Context, tick int64, owner, from, to stri
 	if err != nil {
 		return domain.Trip{}, err
 	}
-	f.trip = domain.Trip{Caravan: "c1", Owner: owner, Route: route, Depart: tick, Speed: 10, Cargo: cargo}
+	f.trip = domain.Trip{Caravan: "c1", Owner: owner, Route: route, Depart: tick, Speed: 10, Cargo: cargo, Escorts: escorts}
 	return f.trip, f.err // a pending load still returns the stored trip
 }
 

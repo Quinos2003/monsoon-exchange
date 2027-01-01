@@ -56,8 +56,14 @@ func (m *mapLedger) Balance(_ context.Context, a domain.AccountID, asset domain.
 	return m.bal[domain.BalanceKey{Account: a, Asset: asset}], nil
 }
 
-func (m *mapLedger) AccountBalances(context.Context, domain.AccountID) (map[domain.Asset]int64, error) {
-	return nil, nil
+func (m *mapLedger) AccountBalances(_ context.Context, a domain.AccountID) (map[domain.Asset]int64, error) {
+	out := map[domain.Asset]int64{}
+	for k, v := range m.bal {
+		if k.Account == a && v != 0 {
+			out[k.Asset] = v
+		}
+	}
+	return out, nil
 }
 
 func (m *mapLedger) Holds(_ context.Context, port string) (map[domain.BalanceKey]int64, error) {

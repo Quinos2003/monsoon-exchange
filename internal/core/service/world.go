@@ -40,6 +40,10 @@ var ErrLoadPending = errors.New("caravan load pending")
 // skipped or queued for retry, and the world still runs.
 var ErrTripStoreUnavailable = errors.New("trip store unavailable")
 
+// ErrBandStoreUnavailable wraps a Restore failure to read the band store.
+// Like ErrTripStoreUnavailable it means nothing was restored.
+var ErrBandStoreUnavailable = errors.New("band store unavailable")
+
 // CaravanView is a caravan as clients see it.
 type CaravanView struct {
 	Caravan   string
@@ -50,11 +54,19 @@ type CaravanView struct {
 	Length    int64
 }
 
-// Frame is the result of one tick: every zone's caravans and the trips
-// that finished this tick.
+// BandView is a raider band as clients see it.
+type BandView struct {
+	Owner  string
+	Pos    domain.Point
+	Target domain.Point
+}
+
+// Frame is the result of one tick: every zone's caravans and bands, and
+// the trips that finished this tick.
 type Frame struct {
 	Tick     int64
 	Zones    map[domain.ZoneID][]CaravanView
+	Bands    map[domain.ZoneID][]BandView
 	Arrivals []domain.Trip
 }
 
@@ -64,12 +76,13 @@ type Frame struct {
 type zone struct {
 	id    domain.ZoneID
 	trips map[string]domain.Trip
+	bands map[string]domain.Band // by owner
 }
 
 // step advances the zone to tick and reports caravans that left it and
 // caravans that arrived. It reads only its own state, so zones step in
 // parallel.
-func (z *zone) step(w domain.World, tick int64) (views []CaravanView, out, arrived []domain.Trip) {
+func (z *zone) step(w domain.World, tick int64) (views []CaravanView, out, arrived []domain.Trip, bands []BandView, outBands []domain.Band) {
 	ids := make([]string, 0, len(z.trips))
 	for id := range z.trips {
 		ids = append(ids, id)
@@ -90,8 +103,25 @@ func (z *zone) step(w domain.World, tick int64) (views []CaravanView, out, arriv
 		}
 		views = append(views, view(t, tick))
 	}
-	return views, out, arrived
+	owners := make([]string, 0, len(z.bands))
+	for o := range z.bands {
+		owners = append(owners, o)
+	}
+	sort.Strings(owners)
+	for _, o := range owners {
+		b := z.bands[o].Step()
+		if w.ZoneOf(b.Pos) != z.id {
+			delete(z.bands, o)
+			outBands = append(outBands, b)
+			continue
+		}
+		z.bands[o] = b
+		bands = append(bands, bandView(b))
+	}
+	return views, out, arrived, bands, outBands
 }
+
+func bandView(b domain.Band) BandView { return BandView{Owner: b.Owner, Pos: b.Pos, Target: b.Target} }
 
 func view(t domain.Trip, tick int64) CaravanView {
 	return CaravanView{Caravan: t.Caravan, Owner: t.Owner, From: t.Route.From, To: t.Route.To,
@@ -103,10 +133,17 @@ func view(t domain.Trip, tick int64) CaravanView {
 // entry when a caravan departs and an unload entry at its destination,
 // both idempotent per caravan.
 type World struct {
-	world  domain.World
-	ledger ports.Ledger
-	store  ports.TripStore
+	world    domain.World
+	ledger   ports.Ledger
+	store    ports.TripStore
+	bands    ports.BandStore // nil disables raids
+	raidSeed []byte          // keys raid rolls; never logged
+	// raided marks caravans looted this trip (guarded by mu; dropped when
+	// the caravan leaves the road). The loot entry's key is the durable
+	// record; this only saves a roll.
+	raided map[string]bool
 
+	raidMu     sync.Mutex // serialises Attack and Dock
 	mu         sync.Mutex
 	now        int64 // the latest tick seen by Restore or Tick
 	zones      map[domain.ZoneID]*zone
@@ -124,9 +161,9 @@ func NewWorld(w domain.World, ledger ports.Ledger, store ports.TripStore) (*Worl
 	if err := w.Validate(); err != nil {
 		return nil, err
 	}
-	x := &World{world: w, ledger: ledger, store: store, zones: map[domain.ZoneID]*zone{}, backoff: map[string]retryState{}}
+	x := &World{world: w, ledger: ledger, store: store, zones: map[domain.ZoneID]*zone{}, backoff: map[string]retryState{}, raided: map[string]bool{}}
 	for _, id := range w.Zones() {
-		x.zones[id] = &zone{id: id, trips: map[string]domain.Trip{}}
+		x.zones[id] = &zone{id: id, trips: map[string]domain.Trip{}, bands: map[string]domain.Band{}}
 	}
 	return x, nil
 }
@@ -152,14 +189,15 @@ func loadKey(caravan string) string   { return "load:" + caravan }
 func unloadKey(caravan string) string { return "unload:" + caravan }
 
 // Dispatch sends owner's cargo from one port to another, departing at
-// tick. The trip is stored first, then the cargo is loaded; if the owner
+// tick, with escorts hired for domain.EscortFee each (paid in the same
+// entry as the load). The trip is stored first, then the cargo is loaded; if the owner
 // lacks the goods the trip is cancelled and the ledger error returned. If
 // the load fails any other way (the entry may or may not have committed),
 // Dispatch returns the stored trip and an error matching ErrLoadPending,
 // and the load is retried every tick until it settles, so cargo is never
 // stranded in a caravan nobody moves. Do not retry Dispatch on
 // ErrLoadPending.
-func (x *World) Dispatch(ctx context.Context, tick int64, owner, from, to string, cargo map[domain.Asset]int64) (domain.Trip, error) {
+func (x *World) Dispatch(ctx context.Context, tick int64, owner, from, to string, cargo map[domain.Asset]int64, escorts int64) (domain.Trip, error) {
 	if _, ok := x.world.Port(from); !ok {
 		return domain.Trip{}, fmt.Errorf("%w: %s", ErrUnknownPort, from)
 	}
@@ -174,7 +212,7 @@ func (x *World) Dispatch(ctx context.Context, tick int64, owner, from, to string
 	if route.Sea {
 		speed = SeaSpeed
 	}
-	trip := domain.Trip{Caravan: "pending", Owner: owner, Route: route, Depart: tick, Speed: speed, Cargo: maps.Clone(cargo)}
+	trip := domain.Trip{Caravan: "pending", Owner: owner, Route: route, Depart: tick, Speed: speed, Cargo: maps.Clone(cargo), Escorts: escorts}
 	if err := trip.Validate(); err != nil {
 		return domain.Trip{}, err
 	}
@@ -213,6 +251,9 @@ func (x *World) place(t domain.Trip, tick int64) {
 // Retrying it is safe: the entry is keyed by caravan.
 func (x *World) load(ctx context.Context, t domain.Trip) error {
 	e, err := domain.CargoEntry(loadKey(t.Caravan), domain.EntryLoad, t.Route.From, t.Owner, t.Caravan, t.Cargo)
+	if err == nil && t.Escorts > 0 {
+		e, err = e.WithEscortFee(t.Route.From, t.Owner, t.Escorts*domain.EscortFee)
+	}
 	if err == nil {
 		_, err = x.ledger.Post(ctx, WorldActor, e)
 	}
@@ -262,11 +303,18 @@ func (x *World) checkStored(t domain.Trip) error {
 // start it if the owner now holds the goods. The ledger stays consistent.
 func (x *World) Restore(ctx context.Context, tick int64) error {
 	x.advance(tick)
+	bandSkips, err := x.restoreBands(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrBandStoreUnavailable, err)
+	}
 	recs, err := x.store.Active(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrTripStoreUnavailable, err)
 	}
 	var errs []error
+	if bandSkips != nil {
+		errs = append(errs, bandSkips)
+	}
 	for _, r := range recs {
 		if err := x.checkStored(r.Trip); err != nil {
 			errs = append(errs, fmt.Errorf("skip stored trip %s: %w", r.Trip.Caravan, err))
@@ -345,19 +393,22 @@ func (x *World) Tick(ctx context.Context, tick int64) (Frame, error) {
 	type result struct {
 		views        []CaravanView
 		out, arrived []domain.Trip
+		bands        []BandView
+		outBands     []domain.Band
 	}
 	results := make([]result, len(ids))
 	var wg sync.WaitGroup
 	for i, id := range ids {
 		wg.Go(func() {
 			r := &results[i]
-			r.views, r.out, r.arrived = x.zones[id].step(x.world, tick)
+			r.views, r.out, r.arrived, r.bands, r.outBands = x.zones[id].step(x.world, tick)
 		})
 	}
 	wg.Wait()
-	frame := Frame{Tick: tick, Zones: map[domain.ZoneID][]CaravanView{}}
+	frame := Frame{Tick: tick, Zones: map[domain.ZoneID][]CaravanView{}, Bands: map[domain.ZoneID][]BandView{}}
 	for i, id := range ids {
 		frame.Zones[id] = results[i].views
+		frame.Bands[id] = results[i].bands
 	}
 	// Handoff, in zone order so the result never depends on scheduling.
 	for _, r := range results {
@@ -367,9 +418,23 @@ func (x *World) Tick(ctx context.Context, tick int64) (Frame, error) {
 			frame.Zones[to] = append(frame.Zones[to], view(t, tick))
 		}
 		x.pending = append(x.pending, r.arrived...)
+		for _, t := range r.arrived {
+			delete(x.raided, t.Caravan) // off the road: no more raids
+		}
+		for _, b := range r.outBands {
+			to := x.world.ZoneOf(b.Pos)
+			x.zones[to].bands[b.Owner] = b
+			frame.Bands[to] = append(frame.Bands[to], bandView(b))
+		}
 	}
 	for id := range frame.Zones {
 		sortViews(frame.Zones[id])
+		sort.Slice(frame.Bands[id], func(i, j int) bool { return frame.Bands[id][i].Owner < frame.Bands[id][j].Owner })
+	}
+	saveBands := x.bands != nil && tick%bandSaveEvery == 0
+	var toSave []domain.Band
+	if saveBands {
+		toSave = x.allBandsLocked()
 	}
 	arrivals := x.pending
 	x.pending = nil
@@ -396,6 +461,11 @@ func (x *World) Tick(ctx context.Context, tick int64) (Frame, error) {
 		x.pending = append(retry, x.pending...)
 		x.mu.Unlock()
 	}
+	for _, b := range toSave {
+		if err := x.bands.Save(ctx, b); err != nil {
+			errs = append(errs, fmt.Errorf("save band %s: %w", b.Owner, err))
+		}
+	}
 	return frame, errors.Join(errs...)
 }
 
@@ -403,13 +473,29 @@ func sortViews(v []CaravanView) {
 	sort.Slice(v, func(i, j int) bool { return v[i].Caravan < v[j].Caravan })
 }
 
+// unload moves whatever the caravan still carries (raids may have taken
+// some) into its owner's account at the destination. A raid racing the
+// unload makes the entry overdraw; it fails and is retried next tick with
+// the new balance.
 func (x *World) unload(ctx context.Context, t domain.Trip) error {
-	e, err := domain.CargoEntry(unloadKey(t.Caravan), domain.EntryUnload, t.Route.To, t.Owner, t.Caravan, t.Cargo)
+	left, err := x.ledger.AccountBalances(ctx, domain.CargoAccount(t.Owner, t.Caravan))
 	if err != nil {
 		return err
 	}
-	if _, err := x.ledger.Post(ctx, WorldActor, e); err != nil {
-		return err
+	cargo := map[domain.Asset]int64{}
+	for a, n := range left {
+		if n > 0 {
+			cargo[a] = n
+		}
+	}
+	if len(cargo) > 0 {
+		e, err := domain.CargoEntry(unloadKey(t.Caravan), domain.EntryUnload, t.Route.To, t.Owner, t.Caravan, cargo)
+		if err != nil {
+			return err
+		}
+		if _, err := x.ledger.Post(ctx, WorldActor, e); err != nil {
+			return err
+		}
 	}
 	return x.store.SetStatus(ctx, t.Caravan, ports.TripArrived)
 }

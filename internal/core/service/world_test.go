@@ -72,7 +72,7 @@ func bal(l *mapLedger, id domain.AccountID, a domain.Asset) int64 {
 func TestCaravanCarriesCargoAcrossZones(t *testing.T) {
 	ctx := context.Background()
 	w, l, s := newTestWorld(t)
-	trip, err := w.Dispatch(ctx, 1000, "asha", "kaveri", "ambergate", map[domain.Asset]int64{domain.Rice: 20})
+	trip, err := w.Dispatch(ctx, 1000, "asha", "kaveri", "ambergate", map[domain.Asset]int64{domain.Rice: 20}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,16 +125,16 @@ func TestDispatchRejects(t *testing.T) {
 	ctx := context.Background()
 	w, l, s := newTestWorld(t)
 	rice := map[domain.Asset]int64{domain.Rice: 20}
-	if _, err := w.Dispatch(ctx, 0, "asha", "kaveri", "atlantis", rice); !errors.Is(err, ErrUnknownPort) {
+	if _, err := w.Dispatch(ctx, 0, "asha", "kaveri", "atlantis", rice, 0); !errors.Is(err, ErrUnknownPort) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := w.Dispatch(ctx, 0, "asha", "saltmere", "tamraghat", rice); !errors.Is(err, domain.ErrNoRoute) {
+	if _, err := w.Dispatch(ctx, 0, "asha", "saltmere", "tamraghat", rice, 0); !errors.Is(err, domain.ErrNoRoute) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 0}); !errors.Is(err, domain.ErrInvalidTrip) {
+	if _, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 0}, 0); !errors.Is(err, domain.ErrInvalidTrip) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 51}); !errors.Is(err, domain.ErrInsufficientFunds) {
+	if _, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 51}, 0); !errors.Is(err, domain.ErrInsufficientFunds) {
 		t.Fatalf("got %v", err)
 	}
 	if len(s.recs) != 1 || s.recs["c1"].Status != ports.TripCancelled {
@@ -160,7 +160,7 @@ func TestFailedLoadAndUnloadAreRetried(t *testing.T) {
 	ctx := context.Background()
 	w, l, s := newTestWorld(t)
 	l.retryable = 1
-	if tr, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 5}); !errors.Is(err, ports.ErrRetryable) || !errors.Is(err, ErrLoadPending) || tr.Caravan != "c1" {
+	if tr, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 5}, 0); !errors.Is(err, ports.ErrRetryable) || !errors.Is(err, ErrLoadPending) || tr.Caravan != "c1" {
 		t.Fatalf("got %+v, %v", tr, err)
 	}
 	if s.recs["c1"].Status != ports.TripLoading {
@@ -187,8 +187,8 @@ func TestRestoreResumesTrips(t *testing.T) {
 	ctx := context.Background()
 	w, l, s := newTestWorld(t)
 	rice := map[domain.Asset]int64{domain.Rice: 5}
-	mid, _ := w.Dispatch(ctx, 0, "asha", "kaveri", "ambergate", rice)
-	done, _ := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", rice)
+	mid, _ := w.Dispatch(ctx, 0, "asha", "kaveri", "ambergate", rice, 0)
+	done, _ := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", rice, 0)
 	// A crash between storing a trip and loading it.
 	route, _ := domain.Coast().RouteBetween("kaveri", "indrasar")
 	id, _ := s.Create(ctx, domain.Trip{Owner: "asha", Route: route, Depart: 0, Speed: RoadSpeed, Cargo: rice})
@@ -237,7 +237,7 @@ func TestWorldTickIsDeterministic(t *testing.T) {
 		for tick := int64(0); tick < 4000; tick++ {
 			if tick%500 == 0 {
 				for _, p := range []struct{ who, from, to string }{{"asha", "kaveri", "ambergate"}, {"ravi", "kaveri", "indrasar"}} {
-					if _, err := w.Dispatch(ctx, tick, p.who, p.from, p.to, map[domain.Asset]int64{domain.Rice: 1}); err != nil {
+					if _, err := w.Dispatch(ctx, tick, p.who, p.from, p.to, map[domain.Asset]int64{domain.Rice: 1}, 0); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -268,7 +268,7 @@ func TestWorldTickIsDeterministic(t *testing.T) {
 func TestRestoreSkipsBadRecords(t *testing.T) {
 	ctx := context.Background()
 	w, l, s := newTestWorld(t)
-	good, err := w.Dispatch(ctx, 0, "asha", "kaveri", "ambergate", map[domain.Asset]int64{domain.Rice: 5})
+	good, err := w.Dispatch(ctx, 0, "asha", "kaveri", "ambergate", map[domain.Asset]int64{domain.Rice: 5}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +310,7 @@ func TestRestoreQueuesFailedLoads(t *testing.T) {
 	route, _ := domain.Coast().RouteBetween("kaveri", "saltmere")
 	rice := map[domain.Asset]int64{domain.Rice: 5}
 	id, _ := s.Create(ctx, domain.Trip{Owner: "asha", Route: route, Speed: RoadSpeed, Cargo: rice})
-	later, err := w.Dispatch(ctx, 0, "asha", "kaveri", "ambergate", rice)
+	later, err := w.Dispatch(ctx, 0, "asha", "kaveri", "ambergate", rice, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func TestRefusedLoadCancelIsRetriedNotTheLoad(t *testing.T) {
 	ctx := context.Background()
 	w, l, s := newTestWorld(t)
 	s.failCancel = 2 // at Dispatch and on the first retry
-	trip, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 51})
+	trip, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 51}, 0)
 	if !errors.Is(err, ErrLoadPending) || !errors.Is(err, domain.ErrInsufficientFunds) || trip.Caravan != "c1" {
 		t.Fatalf("got %+v, %v", trip, err)
 	}
@@ -359,7 +359,7 @@ func TestLoadRetriedUntilItSettles(t *testing.T) {
 	ctx := context.Background()
 	w, l, s := newTestWorld(t)
 	l.retryable = 3 // Dispatch and the next two attempts fail
-	if _, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 5}); !errors.Is(err, ErrLoadPending) {
+	if _, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 5}, 0); !errors.Is(err, ErrLoadPending) {
 		t.Fatalf("got %v", err)
 	}
 	failures := 0
@@ -378,7 +378,7 @@ func TestLoadRetriedUntilItSettles(t *testing.T) {
 func TestFailingUnloadBacksOff(t *testing.T) {
 	ctx := context.Background()
 	w, l, _ := newTestWorld(t)
-	trip, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 5})
+	trip, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 5}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +412,7 @@ func TestLateLoadOfArrivedTripUnloads(t *testing.T) {
 	ctx := context.Background()
 	w, l, _ := newTestWorld(t)
 	l.retryable = 1
-	trip, _ := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 5})
+	trip, _ := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 5}, 0)
 	f, err := w.Tick(ctx, trip.ArrivalTick()+10)
 	if err != nil || len(f.Arrivals) != 1 || countViews(f) != 0 {
 		t.Fatalf("%v, %d arrivals, %d on map", err, len(f.Arrivals), countViews(f))
@@ -427,11 +427,11 @@ func TestTwoArrivalsInOneTick(t *testing.T) {
 	ctx := context.Background()
 	w, l, _ := newTestWorld(t)
 	l.fund("ravi", domain.Rice, 50)
-	a, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 5})
+	a, err := w.Dispatch(ctx, 0, "asha", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 5}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.Dispatch(ctx, 0, "ravi", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 7}); err != nil {
+	if _, err := w.Dispatch(ctx, 0, "ravi", "kaveri", "saltmere", map[domain.Asset]int64{domain.Rice: 7}, 0); err != nil {
 		t.Fatal(err)
 	}
 	if f, err := w.Tick(ctx, a.ArrivalTick()); err != nil || len(f.Arrivals) != 2 {
