@@ -19,13 +19,14 @@ export interface EngineEvent {
 }
 
 export type Outbound =
-  | { type: "welcome"; player: string; secret?: string; port: string; goods: string[] }
-  | { type: "balances"; spendable: Record<string, number>; held: Record<string, number> }
-  | { type: "book"; good: string; bids: Level[]; asks: Level[] }
+  | { type: "welcome"; player: string; secret?: string; port: string; ports: string[]; goods: string[] }
+  | { type: "balances"; port: string; spendable: Record<string, number>; held: Record<string, number> }
+  | { type: "book"; port: string; good: string; bids: Level[]; asks: Level[] }
   | { type: "ack"; reqId: string; events: EngineEvent[] }
-  | { type: "trade"; good: string; seq: number; price: number; qty: number; side: "buy" | "sell" }
+  | { type: "trade"; port: string; good: string; seq: number; price: number; qty: number; side: "buy" | "sell" }
   | {
       type: "fill";
+      port: string;
       good: string;
       seq: number;
       orderId: number;
@@ -39,6 +40,7 @@ export type Outbound =
 export interface PlaceMsg {
   type: "place";
   reqId: string;
+  port: string;
   good: string;
   coid: string;
   side: "buy" | "sell";
@@ -51,6 +53,7 @@ export interface PlaceMsg {
 export interface CancelMsg {
   type: "cancel";
   reqId: string;
+  port: string;
   good: string;
   orderId: number;
 }
