@@ -103,6 +103,7 @@ type World struct {
 	store  ports.TripStore
 
 	mu         sync.Mutex
+	now        int64 // the latest tick seen by Restore or Tick
 	zones      map[domain.ZoneID]*zone
 	pending    []domain.Trip // arrived, unload not yet posted
 	loading    []domain.Trip // load failed for a reason other than funds
@@ -124,6 +125,20 @@ func NewWorld(w domain.World, ledger ports.Ledger, store ports.TripStore) (*Worl
 
 // Map returns the static world.
 func (x *World) Map() domain.World { return x.world }
+
+// Now returns the latest tick passed to Restore or Tick: the departure
+// tick for caravans dispatched now.
+func (x *World) Now() int64 {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.now
+}
+
+func (x *World) advance(tick int64) {
+	x.mu.Lock()
+	x.now = max(x.now, tick)
+	x.mu.Unlock()
+}
 
 func loadKey(caravan string) string   { return "load:" + caravan }
 func unloadKey(caravan string) string { return "unload:" + caravan }
@@ -238,6 +253,7 @@ func (x *World) checkStored(t domain.Trip) error {
 // in memory, so after a crash Restore retries that trip's load, which can
 // start it if the owner now holds the goods. The ledger stays consistent.
 func (x *World) Restore(ctx context.Context, tick int64) error {
+	x.advance(tick)
 	recs, err := x.store.Active(ctx)
 	if err != nil {
 		return err
@@ -274,6 +290,7 @@ func (x *World) Restore(ctx context.Context, tick int64) error {
 // whose unload fails stay queued and are retried next tick; the error is
 // returned so the caller can log it.
 func (x *World) Tick(ctx context.Context, tick int64) (Frame, error) {
+	x.advance(tick)
 	var errs []error
 	x.mu.Lock()
 	loading, cancelling := x.loading, x.cancelling

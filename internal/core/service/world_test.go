@@ -406,3 +406,16 @@ func TestTwoArrivalsInOneTick(t *testing.T) {
 		t.Fatal("an unload was lost")
 	}
 }
+
+func TestWorldNowFollowsTicks(t *testing.T) {
+	w, _, _ := newTestWorld(t)
+	ctx := context.Background()
+	if err := w.Restore(ctx, 40); err != nil || w.Now() != 40 {
+		t.Fatalf("now %d %v", w.Now(), err)
+	}
+	_, _ = w.Tick(ctx, 45)
+	_, _ = w.Tick(ctx, 44) // a late tick never moves the clock back
+	if w.Now() != 45 {
+		t.Fatalf("now %d", w.Now())
+	}
+}
