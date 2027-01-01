@@ -115,7 +115,7 @@ func concurrentCreate(t *testing.T, s ports.TripStore) {
 	errs := make([]error, n)
 	var wg sync.WaitGroup
 	for i := range n {
-		wg.Go(func() { ids[i], errs[i] = s.Create(context.Background(), sample()) })
+		wg.Go(func() { ids[i], errs[i] = s.Create(context.Background(), Sample()) })
 	}
 	wg.Wait()
 	seen := map[string]bool{}
