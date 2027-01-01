@@ -28,7 +28,40 @@ func Run(t *testing.T, newLog func(t *testing.T) Log) {
 	t.Run("FiltersAndKeepsOrder", func(t *testing.T) { filters(t, newLog(t)) })
 	t.Run("StoresCopies", func(t *testing.T) { copies(t, newLog(t)) })
 	t.Run("RejectsMalformedRecords", func(t *testing.T) { malformed(t, newLog(t)) })
+	t.Run("ClientOrderIDsExact", func(t *testing.T) { clientOrderIDs(t, newLog(t)) })
 	t.Run("RandomEpochVerifies", func(t *testing.T) { randomEpoch(t, newLog(t)) })
+}
+
+// clientOrderIDs stores every id shape the domain accepts that a text or
+// JSON store could mangle, and requires each back byte for byte. Ids the
+// domain rejects (NUL, invalid UTF-8, non-ASCII) never reach a log; see
+// domain.ValidClientOrderID.
+func clientOrderIDs(t *testing.T, l Log) {
+	var all []byte
+	for c := byte(0x21); c <= 0x7e; c++ {
+		all = append(all, c)
+	}
+	ids := []string{`\u0000`, `\\u0000`, `"`, `\`, `\"`, `<>&'`, `%00`, `${x}`,
+		string(all[:domain.MaxClientOrderIDLen]), string(all[domain.MaxClientOrderIDLen:])}
+	for i, id := range ids {
+		if !domain.ValidClientOrderID(id) {
+			t.Fatalf("test id %q is not valid in the domain", id)
+		}
+		p := domain.PlaceOrder{Player: "asha", ClientOrderID: id, Side: domain.Buy, Type: domain.Limit, Price: 1, Qty: 1}
+		ev := domain.Event{Seq: uint64(i + 1), Kind: domain.EvAccepted, Player: "asha", ClientOrderID: id}
+		if err := l.Append(ctx, ports.MarketRecord{Port: "kaveri", Epoch: 1, Good: domain.Rice, Place: &p, Events: []domain.Event{ev}}); err != nil {
+			t.Fatalf("%q: %v", id, err)
+		}
+	}
+	got, err := l.Records(ctx, "kaveri", 1, domain.Rice)
+	if err != nil || len(got) != len(ids) {
+		t.Fatalf("got %d records, err %v", len(got), err)
+	}
+	for i, id := range ids {
+		if got[i].Place.ClientOrderID != id || got[i].Events[0].ClientOrderID != id {
+			t.Fatalf("stored %q as %q / %q", id, got[i].Place.ClientOrderID, got[i].Events[0].ClientOrderID)
+		}
+	}
 }
 
 func roundTrip(t *testing.T, l Log) {
