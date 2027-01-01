@@ -138,8 +138,9 @@ type World struct {
 	store    ports.TripStore
 	bands    ports.BandStore // nil disables raids
 	raidSeed []byte          // keys raid rolls; never logged
-	// raided marks caravans looted this trip (guarded by raidMu). The loot
-	// entry's key is the durable record; this only saves a roll.
+	// raided marks caravans looted this trip (guarded by mu; dropped when
+	// the caravan leaves the road). The loot entry's key is the durable
+	// record; this only saves a roll.
 	raided map[string]bool
 
 	raidMu     sync.Mutex // serialises Attack and Dock
@@ -302,7 +303,8 @@ func (x *World) checkStored(t domain.Trip) error {
 // start it if the owner now holds the goods. The ledger stays consistent.
 func (x *World) Restore(ctx context.Context, tick int64) error {
 	x.advance(tick)
-	if err := x.restoreBands(ctx); err != nil {
+	bandSkips, err := x.restoreBands(ctx)
+	if err != nil {
 		return fmt.Errorf("%w: %w", ErrBandStoreUnavailable, err)
 	}
 	recs, err := x.store.Active(ctx)
@@ -310,6 +312,9 @@ func (x *World) Restore(ctx context.Context, tick int64) error {
 		return fmt.Errorf("%w: %w", ErrTripStoreUnavailable, err)
 	}
 	var errs []error
+	if bandSkips != nil {
+		errs = append(errs, bandSkips)
+	}
 	for _, r := range recs {
 		if err := x.checkStored(r.Trip); err != nil {
 			errs = append(errs, fmt.Errorf("skip stored trip %s: %w", r.Trip.Caravan, err))
@@ -413,6 +418,9 @@ func (x *World) Tick(ctx context.Context, tick int64) (Frame, error) {
 			frame.Zones[to] = append(frame.Zones[to], view(t, tick))
 		}
 		x.pending = append(x.pending, r.arrived...)
+		for _, t := range r.arrived {
+			delete(x.raided, t.Caravan) // off the road: no more raids
+		}
 		for _, b := range r.outBands {
 			to := x.world.ZoneOf(b.Pos)
 			x.zones[to].bands[b.Owner] = b

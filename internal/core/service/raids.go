@@ -78,23 +78,32 @@ func (x *World) putBandLocked(b domain.Band) {
 	x.zones[x.world.ZoneOf(b.Pos)].bands[b.Owner] = b
 }
 
-// restoreBands puts stored bands back on the map.
-func (x *World) restoreBands(ctx context.Context) error {
+// restoreBands puts stored bands back on the map. It returns the bands it
+// skipped (invalid or off this map) separately from a failure to read the
+// store at all.
+func (x *World) restoreBands(ctx context.Context) (skipped, err error) {
 	if x.bands == nil {
-		return nil
+		return nil, nil
 	}
 	all, err := x.bands.All(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	var skips []error
 	for _, b := range all {
-		if b.Validate() == nil && x.world.Contains(b.Pos) {
-			x.putBandLocked(b)
+		if verr := b.Validate(); verr != nil {
+			skips = append(skips, fmt.Errorf("skip stored band of %s: %w", b.Owner, verr))
+			continue
 		}
+		if !x.world.Contains(b.Pos) {
+			skips = append(skips, fmt.Errorf("skip stored band of %s: %v is off the map", b.Owner, b.Pos))
+			continue
+		}
+		x.putBandLocked(b)
 	}
-	return nil
+	return errors.Join(skips...), nil
 }
 
 // RaiseBand musters owner's band at a port.
@@ -110,15 +119,23 @@ func (x *World) RaiseBand(ctx context.Context, owner, port string) (domain.Band,
 	if err := b.Validate(); err != nil {
 		return domain.Band{}, err
 	}
+	// Claim the band in memory, then store it outside x.mu so a slow
+	// database never holds up the tick; undo the claim if the save fails.
 	x.mu.Lock()
-	defer x.mu.Unlock()
 	if _, _, ok := x.findBandLocked(owner); ok {
+		x.mu.Unlock()
 		return domain.Band{}, ErrBandExists
 	}
+	x.putBandLocked(b)
+	x.mu.Unlock()
 	if err := x.bands.Save(ctx, b); err != nil {
+		x.mu.Lock()
+		if _, z, ok := x.findBandLocked(owner); ok {
+			delete(z.bands, owner)
+		}
+		x.mu.Unlock()
 		return domain.Band{}, err
 	}
-	x.putBandLocked(b)
 	return b, nil
 }
 
@@ -128,17 +145,21 @@ func (x *World) Steer(ctx context.Context, owner string, target domain.Point) (d
 		return domain.Band{}, fmt.Errorf("%w: target off the map", domain.ErrInvalidBand)
 	}
 	x.mu.Lock()
-	defer x.mu.Unlock()
 	b, z, ok := x.findBandLocked(owner)
 	if !ok {
+		x.mu.Unlock()
 		return domain.Band{}, ErrNoBand
 	}
 	b.Target = target
 	z.bands[owner] = b
-	return b, x.saveLocked(ctx, b)
+	x.mu.Unlock()
+	// Outside x.mu: if this save fails, Tick's periodic save catches up.
+	return b, x.saveBand(ctx, b)
 }
 
-func (x *World) saveLocked(ctx context.Context, b domain.Band) error {
+// saveBand stores b. Never call it holding x.mu: a slow database must not
+// stall the tick.
+func (x *World) saveBand(ctx context.Context, b domain.Band) error {
 	if x.bands == nil {
 		return nil
 	}
@@ -165,6 +186,7 @@ func (x *World) Attack(ctx context.Context, tick int64, owner, caravan string) (
 			break
 		}
 	}
+	raided := x.raided[caravan]
 	x.mu.Unlock()
 	switch {
 	case !ok:
@@ -177,7 +199,7 @@ func (x *World) Attack(ctx context.Context, tick int64, owner, caravan string) (
 		return RaidResult{ReadyAt: b.ReadyAt}, ErrNotReady
 	case b.Pos.Dist(trip.Position(tick)) > domain.RaidRange:
 		return RaidResult{}, ErrOutOfRange
-	case x.raided[caravan]:
+	case raided:
 		return RaidResult{}, fmt.Errorf("%w: %s", ErrAlreadyRaided, caravan)
 	}
 	res := RaidResult{Roll: domain.RaidRoll(x.raidSeed, owner, caravan, tick)}
@@ -185,11 +207,11 @@ func (x *World) Attack(ctx context.Context, tick int64, owner, caravan string) (
 	res.ReadyAt = tick + domain.RepelStun
 	if res.Hit {
 		res.ReadyAt = tick + domain.AttackCooldown
-		cargo, err := x.ledger.AccountBalances(ctx, domain.CargoAccount(trip.Owner, caravan))
-		if err != nil {
-			return RaidResult{}, err
-		}
-		res.Loot = domain.Loot(cargo)
+		// The cargo is still what was loaded: a caravan is looted once per
+		// trip and unloads only after it leaves the road. Computing loot
+		// from the trip, not the live balance, makes a crash-retry build
+		// the identical entry, so it replays instead of conflicting.
+		res.Loot = domain.Loot(trip.Cargo)
 		if len(res.Loot) > 0 {
 			// One loot entry per caravan: a retry after a crash replays it,
 			// and a second raid on the same trip conflicts on the key even
@@ -199,23 +221,32 @@ func (x *World) Attack(ctx context.Context, tick int64, owner, caravan string) (
 				_, err = x.ledger.Post(ctx, WorldActor, e)
 			}
 			if errors.Is(err, domain.ErrIdempotencyConflict) {
-				x.raided[caravan] = true
+				x.markRaided(caravan)
 				return RaidResult{}, fmt.Errorf("%w: %s", ErrAlreadyRaided, caravan)
 			}
 			if err != nil {
 				return RaidResult{}, err
 			}
 		}
-		x.raided[caravan] = true
+		x.markRaided(caravan)
 	}
 	x.mu.Lock()
-	defer x.mu.Unlock()
-	if cur, cz, ok := x.findBandLocked(owner); ok {
+	cur, cz, ok := x.findBandLocked(owner)
+	if ok {
 		cur.ReadyAt = res.ReadyAt
 		cz.bands[owner] = cur
-		return res, x.saveLocked(ctx, cur)
 	}
-	return res, nil
+	x.mu.Unlock()
+	if !ok {
+		return res, nil
+	}
+	return res, x.saveBand(ctx, cur)
+}
+
+func (x *World) markRaided(caravan string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.raided[caravan] = true
 }
 
 // Dock unloads owner's band at the port within DockRange, returning the
